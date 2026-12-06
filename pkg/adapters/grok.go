@@ -4,7 +4,7 @@ import (
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
 )
 
-// NewGrokAdapter creates an ACP adapter backed by Grok CLI / Grok Bot (`grok -p`).
+// NewGrokAdapter creates a CLI-backed ACP adapter for xAI Grok Build (`grok -p`).
 func NewGrokAdapter(opts ...Option) *CLIAdapter {
 	cfg := CLIAdapterConfig{
 		Name:        "grok",
@@ -16,13 +16,20 @@ func NewGrokAdapter(opts ...Option) *CLIAdapter {
 			SupportsSessionResume:    false,
 			SupportsToolApproval:     false,
 			SupportsStructuredOutput: false,
-			SupportsAutoApprove:      false,
+			SupportsAutoApprove:      true,
 		},
 		BuildCommand: func(session *acp.Session, req acp.Request) (CommandSpec, error) {
-			args := []string{"-p", req.Prompt}
+			var args []string
 			if model := resolveModel(session, req); model != "" {
-				args = append([]string{"--model", model}, args...)
+				args = append(args, "--model", model)
 			}
+			switch req.PermissionMode {
+			case acp.PermissionModeAuto:
+				args = append(args, "--always-approve")
+			case acp.PermissionModePlan:
+				args = append(args, "--permission-mode", "default")
+			}
+			args = append(args, "-p", req.Prompt)
 			return CommandSpec{Args: args}, nil
 		},
 	}

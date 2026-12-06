@@ -225,6 +225,7 @@ func TestYoloFlagPropagation(t *testing.T) {
 		{"agy", adapters.NewAgyAdapter(adapters.WithBinary(stub)), "--dangerously-skip-permissions"},
 		{"omp", adapters.NewOmpAdapter(adapters.WithBinary(stub)), "--plan-yolo"},
 		{"dsh", adapters.NewDshAdapter(adapters.WithBinary(stub)), "--approval-policy never"},
+		{"grok", adapters.NewGrokAdapter(adapters.WithBinary(stub)), "--always-approve"},
 	}
 
 	for _, tc := range cases {
@@ -259,7 +260,7 @@ func TestDefaultRegistryContainsAllAdapters(t *testing.T) {
 	want := []string{
 		"agy", "agy-acp", "anthropic-compat", "claude", "cline", "codex", "codex-acp",
 		"commandcode", "commandcode-acp", "cursor", "dsh", "dsh-acp", "gemini", "goose",
-		"grok", "kimi", "mock", "omp", "openai-compat", "opencode", "opencode-acp", "pi", "qwen",
+		"grok", "grok-acp", "kimi", "mock", "omp", "openai-compat", "opencode", "opencode-acp", "pi", "qwen",
 	}
 	if len(list) != len(want) {
 		t.Fatalf("List len = %d, want %d (%v)", len(list), len(want), list)
