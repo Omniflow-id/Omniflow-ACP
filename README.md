@@ -1,76 +1,127 @@
 # Omniflow-ACP
 
-Reference implementation, shared Go package (`pkg/acp`, `pkg/adapters`), and thin CLI testing harness (`cmd/acp-cli`) for unifying communication between Omniflow Go applications and AI coding agents behind one Agent Communication Protocol (ACP) contract.
+[![CI](https://github.com/Omniflow-id/Omniflow-ACP/actions/workflows/ci.yml/badge.svg)](https://github.com/Omniflow-id/Omniflow-ACP/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Omniflow-id/Omniflow-ACP.svg)](https://pkg.go.dev/github.com/Omniflow-id/Omniflow-ACP)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Supports **dual transports** behind the same `pkg/acp.Adapter` interface (21 built-in adapters):
-- **`cli` transport:** non-interactive CLI wrappers for `agy`, `claude`, `codex`, `commandcode`, `dsh`, `grok`, `omp`, `opencode`, and `pi`.
-- **`acp-stdio` transport (Open-Standard ACP JSON-RPC 2.0 over stdio):** built-in adapters for `agy-acp`, `cline`, `codex-acp`, `commandcode-acp`, `cursor`, `dsh-acp`, `gemini`, `goose`, `kimi`, `opencode-acp`, and `qwen`, plus `adapters.NewGenericACPAdapter` / `--acp-cmd` for any other ACP server.
-- **`mock` transport:** deterministic in-memory adapter for CI and smoke tests.
+Zero-dependency Go library (`pkg/acp`, `pkg/adapters`) and single-binary CLI (`acp-cli`) that unifies communication with AI coding agents behind one Agent Communication Protocol (ACP) contract.
 
-## Quick Start
+Supports **dual transports** behind the same `pkg/acp.Adapter` interface:
+- **Open-Standard ACP (`acp-stdio`):** Bidirectional JSON-RPC 2.0 over stdio ([agentclientprotocol.com](https://agentclientprotocol.com)) — supporting `initialize`, `authenticate`, `session/new`, `session/load`, `session/resume`, `session/set_model`, `session/set_config_option`, `session/prompt` (text + images), `mcpServers`, `session/update`, `usage_update`, `session/request_permission`, and `session/cancel`.
+- **CLI Wrapper (`cli`):** Non-interactive NDJSON/text streaming wrappers with Unix process-group cancellation and Windows `.cmd`/Cursor shim resolution.
+
+## Installation
 
 ```bash
-# Build single static binary (no CGO required)
-CGO_ENABLED=0 go build -o acp-cli ./cmd/acp-cli
+# Install the CLI binary
+go install github.com/Omniflow-id/Omniflow-ACP/cmd/acp-cli@latest
 
-# List registered adapters, transports, and capability matrix
-./acp-cli adapters
-
-# Check local binary readiness (including live ACP JSON-RPC initialize handshake)
-./acp-cli doctor --available-only
-
-# List dynamic models exposed by an Open-Standard ACP adapter
-./acp-cli models --adapter opencode-acp
-
-# Compare multiple adapters side-by-side on the same prompt
-./acp-cli compare --adapters mock,claude,opencode-acp "explain go.mod in 1 line"
-
-# Smoke-test streaming with the built-in mock adapter
-./acp-cli run --adapter mock "halo omniflow"
-
-# Run via native Open-Standard ACP JSON-RPC 2.0 stdio
-./acp-cli run --adapter opencode-acp "explain go.mod in 2 lines"
-./acp-cli run --adapter agy-acp --yolo "list files in pkg/"
-
-# Run ANY future Open-Standard ACP stdio server directly
-./acp-cli run --acp-cmd "codex-acp" "summarize git status"
+# Or add the Go library to your project
+go get github.com/Omniflow-id/Omniflow-ACP
 ```
 
-## Permission Mode (Hybrid)
+## Quick Start (`acp-cli`)
 
-- **Default (safe):** Without `--yolo`, adapters run with their native default permission posture (no permission bypass flags).
-- **Auto-approve (`--yolo`):** Passing `--yolo` sets `acp.PermissionModeAuto` on `acp.Request`, which each supporting adapter maps to its non-interactive auto-approve flag (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--auto`, `--plan-yolo`, `--approval-policy never`). Adapters that do not support auto-approve (e.g. `pi`) reject `PermissionModeAuto` upfront with `acp.ErrUnsupportedCapability`.
-- **Plan mode (`--plan`):** Sets `acp.PermissionModePlan` (read-only / plan posture where supported).
+```bash
+# List all 21 built-in adapters, transports, and capability matrix
+acp-cli adapters
 
-## Go Package Usage
+# Check local readiness (runs live ACP v1 initialize handshake for ACP servers)
+acp-cli doctor --available-only
 
-See [examples/basic/main.go](examples/basic/main.go) for a complete runnable example:
+# List dynamic models exposed by an Open-Standard ACP server
+acp-cli models --adapter opencode-acp
+
+# Smoke-test streaming without API keys
+acp-cli run --adapter mock "hello omniflow"
+acp-cli inspect --adapter mock "tool"
+
+# Run any registered CLI or Open-Standard ACP adapter
+acp-cli run --adapter claude --timeout 60s "explain go.mod in 1 sentence"
+acp-cli run --adapter agy-acp --yolo --timeout 60s "list files in pkg/"
+acp-cli run --adapter commandcode-acp --timeout 60s "summarize README.md"
+
+# Compare multiple agents side-by-side on the same prompt
+acp-cli compare --adapters claude,codex,opencode-acp "explain go.mod in 1 line"
+
+# Run ANY Open-Standard ACP stdio server directly (even unregistered ones)
+acp-cli run --acp-cmd "codex-acp" "summarize git status"
+```
+
+## Built-in Adapters (21)
+
+| Adapter | Transport | Binary / Command | Resume | Approval | Structured | `--yolo` |
+|---|---|---|---|---|---|---|
+| `agy` | `cli` | `agy -p --output-format stream-json` | Yes | No | Yes | Yes |
+| `agy-acp` | `acp-stdio` | `agy acp --stdio` | Yes | Yes | No | Yes |
+| `claude` | `cli` | `claude -p --output-format stream-json` | Yes | No | Yes | Yes |
+| `cline` | `acp-stdio` | `cline --acp` | Yes | Yes | No | Yes |
+| `codex` | `cli` | `codex exec --json` | Yes | No | Yes | Yes |
+| `codex-acp` | `acp-stdio` | `codex-acp` | Yes | Yes | No | Yes |
+| `commandcode` | `cli` | `cmd -p --output-format json` | Yes | No | No | Yes |
+| `commandcode-acp` | `acp-stdio` | `cmd acp` | Yes | Yes | No | Yes |
+| `cursor` | `acp-stdio` | `cursor-agent acp` (`agent`) | Yes | Yes | No | Yes |
+| `dsh` | `cli` | `dsh --profile headless --json` | Yes | No | No | Yes |
+| `dsh-acp` | `acp-stdio` | `dsh --profile acp` | Yes | Yes | No | Yes |
+| `gemini` | `acp-stdio` | `gemini --acp` | Yes | Yes | No | Yes |
+| `goose` | `acp-stdio` | `goose acp` | Yes | Yes | No | Yes |
+| `grok` | `cli` | `grok -p` | No | No | No | No |
+| `kimi` | `acp-stdio` | `kimi acp` | Yes | Yes | No | Yes |
+| `mock` | `mock` | built-in in-memory | Yes | Yes | Yes | Yes |
+| `omp` | `cli` | `omp -p --mode=json` | Yes | No | No | Yes |
+| `opencode` | `cli` | `opencode run --format json` | Yes | No | No | Yes |
+| `opencode-acp` | `acp-stdio` | `opencode acp` | Yes | Yes | No | Yes |
+| `pi` | `cli` | `pi -p --mode json` | Yes | No | No | No |
+| `qwen` | `acp-stdio` | `qwen --acp` | Yes | Yes | No | Yes |
+
+## Go Library Usage
+
+### Single Adapter (Streaming + Permission Policy)
 
 ```go
 reg := adapters.DefaultRegistry()
-adapter, err := reg.Get("claude") // swap to "codex", "opencode", "agy", "pi", "omp", "dsh", or "mock"
+ad, err := reg.Get("opencode-acp") // swap to "agy-acp", "claude", "codex", "commandcode-acp", etc.
 if err != nil {
     return err
 }
 
-sess, err := adapter.InitSession(ctx, acp.SessionOptions{WorkDir: "."})
+sess, err := ad.InitSession(ctx, acp.SessionOptions{
+    WorkDir: ".",
+    MCPServers: []acp.MCPServer{
+        {Name: "docs", Command: "npx", Args: []string{"-y", "@modelcontextprotocol/server-everything"}},
+    },
+})
 if err != nil {
     return err
 }
-defer adapter.CloseSession(context.Background(), sess.ID)
+defer ad.CloseSession(context.Background(), sess.ID)
 
-stream, err := adapter.SendPrompt(ctx, sess, acp.Request{
+stream, err := ad.SendPrompt(ctx, sess, acp.Request{
     Prompt:         "List TODOs in this repo",
     PermissionMode: acp.PermissionModeDefault,
+    ApprovalHandler: func(ctx context.Context, tool acp.ToolCallPayload) acp.ApprovalDecision {
+        return acp.ApprovalAllowOnce
+    },
+})
+for ev := range stream {
+    if ev.Type == acp.EventMessageDelta {
+        fmt.Print(ev.Text)
+    }
+}
+```
+
+### Automatic Multi-Agent Fallback (`FallbackRouter`)
+
+```go
+router := acp.NewFallbackRouter(adapters.DefaultRegistry(), "agy-acp", "opencode-acp", "claude", "codex")
+res, err := router.Execute(ctx, acp.SessionOptions{WorkDir: "."}, acp.Request{
+    Prompt:         "Summarize recent commits",
+    PermissionMode: acp.PermissionModeAuto,
 })
 ```
 
-## Extending with Custom Adapters
+See [examples/basic/main.go](examples/basic/main.go) and [docs/creating-an-adapter.md](docs/creating-an-adapter.md).
 
-See [docs/creating-an-adapter.md](docs/creating-an-adapter.md).
+## Contributing & License
 
-## Testing
-
-```bash
-go test ./...
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the [MIT License](LICENSE).
