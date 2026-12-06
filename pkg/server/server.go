@@ -7,13 +7,87 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
 )
 
+// defaultApprovalTimeout bounds how long a pending interactive approval waits
+// before defaulting to deny, preventing goroutine leaks when a client vanishes.
+const defaultApprovalTimeout = 10 * time.Minute
+
 type managedSession struct {
-	adapter acp.Adapter
-	session *acp.Session
+	adapter   acp.Adapter
+	session   *acp.Session
+	approvals *sessionApprovals
+}
+
+// sessionApprovals tracks in-flight interactive permission requests for one
+// session, keyed by tool call ID.
+type sessionApprovals struct {
+	done chan struct{}
+	once sync.Once
+
+	mu      sync.Mutex
+	pending map[string]chan acp.ApprovalDecision
+}
+
+func newSessionApprovals() *sessionApprovals {
+	return &sessionApprovals{
+		done:    make(chan struct{}),
+		pending: make(map[string]chan acp.ApprovalDecision),
+	}
+}
+
+// add registers a pending approval unless the session is already closing.
+func (a *sessionApprovals) add(callID string, ch chan acp.ApprovalDecision) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	select {
+	case <-a.done:
+		return false
+	default:
+	}
+	a.pending[callID] = ch
+	return true
+}
+
+func (a *sessionApprovals) remove(callID string, ch chan acp.ApprovalDecision) {
+	a.mu.Lock()
+	if cur, ok := a.pending[callID]; ok && cur == ch {
+		delete(a.pending, callID)
+	}
+	a.mu.Unlock()
+}
+
+// resolve delivers decision to the waiting handler, reporting whether a pending
+// approval existed.
+func (a *sessionApprovals) resolve(callID string, decision acp.ApprovalDecision) bool {
+	a.mu.Lock()
+	ch, ok := a.pending[callID]
+	if ok {
+		delete(a.pending, callID)
+	}
+	a.mu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- decision:
+		return true
+	default:
+		return false
+	}
+}
+
+// close unblocks every waiting handler and rejects future registrations.
+func (a *sessionApprovals) close() {
+	a.once.Do(func() {
+		close(a.done)
+		a.mu.Lock()
+		a.pending = make(map[string]chan acp.ApprovalDecision)
+		a.mu.Unlock()
+	})
 }
 
 // Server exposes an acp.Registry over a local HTTP + SSE API so non-Go
@@ -55,6 +129,7 @@ func New(reg *acp.Registry, opts ...Option) *Server {
 	s.mux.HandleFunc("GET /v1/doctor", s.handleDoctor)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/prompt", s.handlePrompt)
+	s.mux.HandleFunc("POST /v1/sessions/{id}/approvals/{callId}", s.handleApproval)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.handleCancel)
 	s.mux.HandleFunc("DELETE /v1/sessions/{id}", s.handleCloseSession)
 	return s
@@ -85,6 +160,9 @@ func (s *Server) CloseAll(ctx context.Context) {
 	s.mu.Unlock()
 
 	for _, ms := range all {
+		if ms.approvals != nil {
+			ms.approvals.close()
+		}
 		_ = ms.adapter.CloseSession(ctx, ms.session.ID)
 	}
 }
@@ -146,10 +224,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	s.sessions[sess.ID] = managedSession{adapter: ad, session: sess}
+	s.sessions[sess.ID] = managedSession{adapter: ad, session: sess, approvals: newSessionApprovals()}
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+type promptRequest struct {
+	acp.Request
+	// InteractiveApproval routes tool permission requests to the approvals
+	// endpoint instead of auto-denying, when not in auto permission mode.
+	InteractiveApproval bool `json:"interactive_approval,omitempty"`
 }
 
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
@@ -162,10 +247,15 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req acp.Request
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var body promptRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "invalid JSON body", acp.ErrInvalidRequest))
 		return
+	}
+	req := body.Request
+
+	if body.InteractiveApproval && req.PermissionMode != acp.PermissionModeAuto {
+		req.ApprovalHandler = s.newApprovalHandler(ms.approvals, r.Context())
 	}
 
 	ch, err := ms.adapter.SendPrompt(r.Context(), ms.session, req)
@@ -219,6 +309,99 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// newApprovalHandler builds an ApprovalHandler that blocks the adapter's
+// permission request until a matching POST /approvals/{callId} arrives, the
+// session is closed, the client disconnects, or a safety timeout elapses.
+func (s *Server) newApprovalHandler(approvals *sessionApprovals, reqCtx context.Context) acp.ApprovalHandler {
+	return func(ctx context.Context, tool acp.ToolCallPayload) acp.ApprovalDecision {
+		callID := strings.TrimSpace(tool.ID)
+		if callID == "" {
+			callID = acp.NewSessionID("call")
+		}
+
+		ch := make(chan acp.ApprovalDecision, 1)
+		if !approvals.add(callID, ch) {
+			return acp.ApprovalDeny
+		}
+		defer approvals.remove(callID, ch)
+
+		timeout := time.NewTimer(defaultApprovalTimeout)
+		defer timeout.Stop()
+
+		select {
+		case decision := <-ch:
+			return decision
+		case <-approvals.done:
+			return acp.ApprovalDeny
+		case <-reqCtx.Done():
+			return acp.ApprovalDeny
+		case <-ctx.Done():
+			return acp.ApprovalDeny
+		case <-timeout.C:
+			return acp.ApprovalDeny
+		}
+	}
+}
+
+type approvalRequest struct {
+	Decision string `json:"decision"`
+}
+
+func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	callID := r.PathValue("callId")
+
+	s.mu.RLock()
+	ms, ok := s.sessions[id]
+	s.mu.RUnlock()
+	if !ok {
+		writeACPError(w, acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", id), acp.ErrSessionNotFound))
+		return
+	}
+
+	var body approvalRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "invalid JSON body", acp.ErrInvalidRequest))
+		return
+	}
+
+	decision, ok := parseApprovalDecision(body.Decision)
+	if !ok {
+		writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "decision must be one of: allow_once, allow_always, deny", acp.ErrInvalidRequest))
+		return
+	}
+
+	if ms.approvals == nil || !ms.approvals.resolve(callID, decision) {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": map[string]string{
+				"code":    "approval_not_found",
+				"message": fmt.Sprintf("no pending approval %q for session %q", callID, id),
+			},
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":     "accepted",
+		"session_id": id,
+		"call_id":    callID,
+		"decision":   string(decision),
+	})
+}
+
+func parseApprovalDecision(raw string) (acp.ApprovalDecision, bool) {
+	switch acp.ApprovalDecision(strings.ToLower(strings.TrimSpace(raw))) {
+	case acp.ApprovalAllowOnce:
+		return acp.ApprovalAllowOnce, true
+	case acp.ApprovalAllowAlways:
+		return acp.ApprovalAllowAlways, true
+	case acp.ApprovalDeny:
+		return acp.ApprovalDeny, true
+	default:
+		return "", false
+	}
+}
+
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.mu.RLock()
@@ -246,6 +429,9 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeACPError(w, acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", id), acp.ErrSessionNotFound))
 		return
+	}
+	if ms.approvals != nil {
+		ms.approvals.close()
 	}
 	_ = ms.adapter.CloseSession(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)

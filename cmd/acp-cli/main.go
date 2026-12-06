@@ -18,6 +18,7 @@ import (
 
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/adapters"
+	"github.com/Omniflow-id/Omniflow-ACP/pkg/mcpserver"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/server"
 )
 
@@ -55,6 +56,8 @@ func runCLI(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		return cmdCompare(ctx, subArgs, reg, stdout, stderr)
 	case "serve":
 		return cmdServe(ctx, subArgs, reg, stdout, stderr)
+	case "mcp-serve":
+		return cmdMCPServe(ctx, subArgs, reg, stdout, stderr)
 	case "run":
 		return cmdRun(ctx, subArgs, reg, stdout, stderr, logger, false)
 	case "inspect":
@@ -78,6 +81,7 @@ Usage:
   acp-cli models --adapter <name> [--json]
   acp-cli compare --adapters a,b,c [flags] "<prompt>"
   acp-cli serve [--addr 127.0.0.1:8787] [--allow-origin "*"]
+  acp-cli mcp-serve [--name <server-name>] [--version <version>]
   acp-cli run --adapter <name> [flags] "<prompt>"
   acp-cli inspect --adapter <name> [flags] "<prompt>"
 
@@ -575,6 +579,29 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 	fmt.Fprintf(stdout, "Omniflow-ACP HTTP+SSE server listening on http://%s\n", *addr)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(stderr, "serve error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdMCPServe(ctx context.Context, args []string, reg *acp.Registry, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mcp-serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	name := fs.String("name", "omniflow-acp", "MCP serverInfo.name")
+	version := fs.String("version", "0.1.0", "MCP serverInfo.version")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	srv := mcpserver.New(reg,
+		mcpserver.WithInput(os.Stdin),
+		mcpserver.WithOutput(stdout),
+		mcpserver.WithErrorOutput(stderr),
+		mcpserver.WithName(*name),
+		mcpserver.WithVersion(*version),
+	)
+	if err := srv.Serve(ctx); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(stderr, "mcp-serve error: %v\n", err)
 		return 1
 	}
 	return 0
