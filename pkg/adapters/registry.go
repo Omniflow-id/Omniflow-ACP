@@ -34,6 +34,7 @@ func DefaultRegistry() *acp.Registry {
 	reg.MustRegister(NewDshACPAdapter())
 	reg.MustRegister(NewGeminiAdapter())
 	reg.MustRegister(NewGooseAdapter())
+	reg.MustRegister(NewGrokACPAdapter())
 	reg.MustRegister(NewKimiAdapter())
 	reg.MustRegister(NewOpenCodeACPAdapter())
 	reg.MustRegister(NewQwenAdapter())

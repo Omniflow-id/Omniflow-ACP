@@ -101,6 +101,16 @@ func NewGooseAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
 	}, opts...)
 }
 
+// NewGrokACPAdapter creates an Open-Standard ACP adapter backed by xAI Grok Build
+// (`grok agent stdio`).
+func NewGrokACPAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
+	return newConfiguredACPAdapter(ACPStdioConfig{
+		Name:   "grok-acp",
+		Binary: "grok",
+		Args:   []string{"agent", "stdio"},
+	}, opts...)
+}
+
 // NewGeminiAdapter creates an Open-Standard ACP adapter backed by Gemini CLI (`gemini --acp`).
 func NewGeminiAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
 	return newConfiguredACPAdapter(ACPStdioConfig{

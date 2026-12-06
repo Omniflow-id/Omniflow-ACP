@@ -11,7 +11,7 @@ Supports **three transports** behind the same `pkg/acp.Adapter` interface:
 - **CLI Wrapper (`cli`):** Non-interactive NDJSON/text streaming wrappers with Unix process-group cancellation and Windows `.cmd`/Cursor shim resolution.
 - **BYOK HTTP (`http`):** OpenAI-compatible (`/chat/completions`) and Anthropic-compatible (`/v1/messages`) SSE streaming adapters for API-key providers (OpenAI, Anthropic, Orvix, OpenRouter, Ollama, LiteLLM).
 
-Plus **`acp-cli serve`** — a localhost HTTP + SSE gateway so Web, Tauri, Electron, Python, Rust, or mobile chat apps can orchestrate all 23 adapters as a sidecar without writing Go.
+Plus **`acp-cli serve`** — a localhost HTTP + SSE gateway so Web, Tauri, Electron, Python, Rust, or mobile chat apps can orchestrate all 24 adapters as a sidecar without writing Go.
 
 ## Installation
 
@@ -26,7 +26,7 @@ go get github.com/Omniflow-id/Omniflow-ACP
 ## Quick Start (`acp-cli`)
 
 ```bash
-# List all 23 built-in adapters, transports, and capability matrix
+# List all 24 built-in adapters, transports, and capability matrix
 acp-cli adapters
 
 # Start local HTTP + SSE sidecar gateway (for Web / Tauri / Electron / TS / Python / Rust apps)
@@ -54,7 +54,7 @@ acp-cli compare --adapters claude,codex,opencode-acp "explain go.mod in 1 line"
 acp-cli run --acp-cmd "codex-acp" "summarize git status"
 ```
 
-## Built-in Adapters (23)
+## Built-in Adapters (24)
 
 | Adapter | Transport | Binary / Command | Resume | Approval | Structured | `--yolo` |
 |---|---|---|---|---|---|---|
@@ -72,7 +72,8 @@ acp-cli run --acp-cmd "codex-acp" "summarize git status"
 | `dsh-acp` | `acp-stdio` | `dsh --profile acp` | Yes | Yes | No | Yes |
 | `gemini` | `acp-stdio` | `gemini --acp` | Yes | Yes | No | Yes |
 | `goose` | `acp-stdio` | `goose acp` | Yes | Yes | No | Yes |
-| `grok` | `cli` | `grok -p` | No | No | No | No |
+| `grok` | `cli` | `grok -p` (`--always-approve`) | No | No | No | Yes |
+| `grok-acp` | `acp-stdio` | `grok agent stdio` | Yes | Yes | No | Yes |
 | `kimi` | `acp-stdio` | `kimi acp` | Yes | Yes | No | Yes |
 | `mock` | `mock` | built-in in-memory | Yes | Yes | Yes | Yes |
 | `omp` | `cli` | `omp -p --mode=json` | Yes | No | No | Yes |
