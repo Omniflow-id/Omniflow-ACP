@@ -41,6 +41,7 @@ func (m *MockAdapter) Name() string { return "mock" }
 
 func (m *MockAdapter) Capabilities() acp.Capabilities {
 	return acp.Capabilities{
+		Transport:                acp.TransportMock,
 		SupportsStreaming:        true,
 		SupportsSessionResume:    true,
 		SupportsToolApproval:     true,

@@ -6,16 +6,15 @@ Membangun repository `Omniflow-ACP` (`github.com/Omniflow-id/Omniflow-ACP`) seba
 ## Di luar scope
 - Membangun ulang agent reasoning loop, manajemen memori internal, atau eksekusi tool milik masing-masing AI agent (tetap ditangani oleh tool native-nya).
 - GUI atau Web Dashboard.
-- SDK untuk bahasa selain Go pada fase v1.0.
-- Transport Zed ACP JSON-RPC stdio (`agy acp`, `opencode acp`) pada v1.0 — seluruh adapter v1.0 memakai mode CLI non-interaktif (NDJSON/JSON stream bila didukung, fallback text).
+- SDK untuk bahasa selain Go pada fase v1.x.
 - Server HTTP/gRPC jarak jauh atau daemon orchestrator (komunikasi dilakukan langsung in-process lewat Go package atau lokal lewat `acp-cli`).
 - Menyimpan atau mengelola API key / kredensial agent (tetap memakai environment/config native masing-masing tool).
 
 ## Keputusan arsitektur yang disetujui
-- **Lingkup pengerjaan:** Phase 1–3 bertahap (`pkg/acp` + `mock` + `acp-cli`, lalu seluruh 7 adapter `claude`, `codex`, `opencode`, `agy`, `pi`, `omp`, `dsh`, serta `examples/` dan `docs/`).
+- **Lingkup pengerjaan:** Phase 1–3 (`pkg/acp` + `mock` + `acp-cli` + 7 CLI adapter) plus **Open-Standard ACP JSON-RPC 2.0 stdio transport** (`pkg/adapters/acp_stdio.go`) untuk adapter yang sudah mendukung standar ACP (`agy-acp`, `opencode-acp`) dan generic factory (`NewGenericACPAdapter` / `--acp-cmd`) agar siap ketika seluruh agent lain (`claude`, `codex`, `pi`, `omp`, `dsh`) mengadopsi standar ACP.
 - **Visibilitas adapter:** Paket exportable di `pkg/adapters` dengan `adapters.DefaultRegistry()` agar aplikasi Go Omniflow lain dapat langsung meng-import dan memakai adapter bawaan.
-- **Transport v1.0:** Mode CLI non-interaktif (JSON/NDJSON stream bila didukung, fallback text) untuk semua adapter.
-- **Permission mode (hybrid):** Default aman (tanpa bypass permission). `acp.Request` menyediakan field opsional `PermissionMode` (`""`/`default`, `plan`, `auto`). Pada `acp-cli`, flag `--yolo` mengaktifkan `PermissionModeAuto` (non-interactive auto-approve); tanpa `--yolo`, adapter berjalan dalam mode default aman.
+- **Dual Transport:** Mendukung `cli` (non-interaktif NDJSON/text) dan `acp-stdio` (Open-Standard Agent Client Protocol JSON-RPC 2.0 over stdio) di belakang interface `pkg/acp.Adapter` yang sama sehingga caller tidak perlu diubah saat backend bermigrasi ke ACP standar.
+- **Permission mode (hybrid):** Default aman (tanpa bypass permission; pada `acp-stdio` menolak/cancel `session/request_permission` jika tidak ada `ApprovalHandler`). `acp.Request` menyediakan `PermissionMode` (`""`/`default`, `plan`, `auto`) dan `ApprovalHandler` opsional. Pada `acp-cli`, flag `--yolo` mengaktifkan `PermissionModeAuto` (non-interactive auto-approve).
 
 ## Aktor dan alur
 1. **Aplikasi Go di ekosistem Omniflow (Internal Developer)**

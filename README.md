@@ -1,6 +1,10 @@
 # Omniflow-ACP
 
-Reference implementation, shared Go package (`pkg/acp`, `pkg/adapters`), and thin CLI testing harness (`cmd/acp-cli`) for unifying communication between Omniflow Go applications and AI coding agent CLIs (`agy`, `claude`, `codex`, `dsh`, `omp`, `opencode`, `pi`) behind one Agent Communication Protocol (ACP) contract.
+Reference implementation, shared Go package (`pkg/acp`, `pkg/adapters`), and thin CLI testing harness (`cmd/acp-cli`) for unifying communication between Omniflow Go applications and AI coding agents behind one Agent Communication Protocol (ACP) contract.
+
+Supports **dual transports** behind the same `pkg/acp.Adapter` interface:
+- **`cli` transport:** non-interactive CLI wrappers for `agy`, `claude`, `codex`, `dsh`, `omp`, `opencode`, and `pi`.
+- **`acp-stdio` transport (Open-Standard ACP JSON-RPC 2.0 over stdio):** built-in native adapters for `agy-acp` (`agy acp --stdio`) and `opencode-acp` (`opencode acp`), plus `adapters.NewGenericACPAdapter` / `--acp-cmd` for any future CLI or bridge (`claude-code-acp`, `codex-acp`, etc.) as more agents adopt the open ACP standard.
 
 ## Quick Start
 
@@ -8,20 +12,21 @@ Reference implementation, shared Go package (`pkg/acp`, `pkg/adapters`), and thi
 # Build single static binary (no CGO required)
 CGO_ENABLED=0 go build -o acp-cli ./cmd/acp-cli
 
-# List registered adapters and capability matrix
+# List registered adapters, transports, and capability matrix
 ./acp-cli adapters
 
-# Check local binary readiness
+# Check local binary readiness (including live ACP JSON-RPC initialize handshake)
 ./acp-cli doctor
 
 # Smoke-test streaming with the built-in mock adapter
 ./acp-cli run --adapter mock "halo omniflow"
 
-# Inspect raw request/event JSON envelopes
-./acp-cli inspect --adapter mock "tool"
+# Run via native Open-Standard ACP JSON-RPC 2.0 stdio
+./acp-cli run --adapter opencode-acp "explain go.mod in 2 lines"
+./acp-cli run --adapter agy-acp --yolo "list files in pkg/"
 
-# Run a real adapter with non-interactive auto-approve (--yolo)
-./acp-cli run --adapter claude --yolo --timeout 60s "explain go.mod in 2 lines"
+# Run ANY future Open-Standard ACP stdio server directly
+./acp-cli run --acp-cmd "codex-acp" "summarize git status"
 ```
 
 ## Permission Mode (Hybrid)

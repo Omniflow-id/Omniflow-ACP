@@ -48,7 +48,21 @@ reg := adapters.DefaultRegistry()
 reg.MustRegister(myadapter.NewMyToolAdapter())
 ```
 
-## 3. Run the Shared Conformance Suite
+## 3. Connect Any Open-Standard ACP JSON-RPC 2.0 Stdio Agent
+
+When a CLI agent (or bridge such as `claude-code-acp` / `codex-acp`) implements the open **Agent Client Protocol (ACP)** JSON-RPC 2.0 over stdio, you do not need custom flag builders or stdout parsers — register it directly with `adapters.NewGenericACPAdapter`:
+
+```go
+reg := adapters.DefaultRegistry()
+reg.MustRegister(adapters.NewGenericACPAdapter("codex-acp", "codex-acp"))
+```
+
+Bidirectional `session/request_permission` callbacks are handled automatically:
+- Default safe mode cancels permission requests without hanging.
+- `PermissionModeAuto` (`--yolo`) auto-selects an allow option.
+- Set `req.ApprovalHandler` in Go to plug in custom interactive or policy-based approvals.
+
+## 4. Run the Shared Conformance Suite
 
 Every adapter should pass `acptest.RunAdapterConformance` using a stub binary (no network or live API key required):
 
