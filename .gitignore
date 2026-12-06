@@ -36,3 +36,6 @@ go.work.sum
 # Built acp-cli binary
 /acp-cli
 /acp-cli.exe
+
+# Local agent metadata
+.commandcode/
