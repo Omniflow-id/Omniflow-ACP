@@ -82,11 +82,13 @@ func NewClineAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
 	}, opts...)
 }
 
-// NewCommandCodeAdapter creates an Open-Standard ACP adapter backed by `commandcode-acp`.
-func NewCommandCodeAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
+// NewCommandCodeACPAdapter creates an Open-Standard ACP adapter backed by
+// Command Code's native stdio server (`cmd acp`).
+func NewCommandCodeACPAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
 	return newConfiguredACPAdapter(ACPStdioConfig{
-		Name:   "commandcode",
-		Binary: "commandcode-acp",
+		Name:   "commandcode-acp",
+		Binary: "cmd",
+		Args:   []string{"acp"},
 	}, opts...)
 }
 

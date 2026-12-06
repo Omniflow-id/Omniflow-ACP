@@ -115,14 +115,15 @@ printf '{"type":"result","result":""}\n'
 `)
 
 	factories := map[string]func() acp.Adapter{
-		"agy":      func() acp.Adapter { return adapters.NewAgyAdapter(adapters.WithBinary(stub)) },
-		"claude":   func() acp.Adapter { return adapters.NewClaudeAdapter(adapters.WithBinary(stub)) },
-		"codex":    func() acp.Adapter { return adapters.NewCodexAdapter(adapters.WithBinary(stub)) },
-		"dsh":      func() acp.Adapter { return adapters.NewDshAdapter(adapters.WithBinary(stub)) },
-		"grok":     func() acp.Adapter { return adapters.NewGrokAdapter(adapters.WithBinary(stub)) },
-		"omp":      func() acp.Adapter { return adapters.NewOmpAdapter(adapters.WithBinary(stub)) },
-		"opencode": func() acp.Adapter { return adapters.NewOpenCodeAdapter(adapters.WithBinary(stub)) },
-		"pi":       func() acp.Adapter { return adapters.NewPiAdapter(adapters.WithBinary(stub)) },
+		"agy":         func() acp.Adapter { return adapters.NewAgyAdapter(adapters.WithBinary(stub)) },
+		"claude":      func() acp.Adapter { return adapters.NewClaudeAdapter(adapters.WithBinary(stub)) },
+		"codex":       func() acp.Adapter { return adapters.NewCodexAdapter(adapters.WithBinary(stub)) },
+		"commandcode": func() acp.Adapter { return adapters.NewCommandCodeCLIAdapter(adapters.WithBinary(stub)) },
+		"dsh":         func() acp.Adapter { return adapters.NewDshAdapter(adapters.WithBinary(stub)) },
+		"grok":        func() acp.Adapter { return adapters.NewGrokAdapter(adapters.WithBinary(stub)) },
+		"omp":         func() acp.Adapter { return adapters.NewOmpAdapter(adapters.WithBinary(stub)) },
+		"opencode":    func() acp.Adapter { return adapters.NewOpenCodeAdapter(adapters.WithBinary(stub)) },
+		"pi":          func() acp.Adapter { return adapters.NewPiAdapter(adapters.WithBinary(stub)) },
 	}
 
 	for name, makeAdapter := range factories {
@@ -219,6 +220,7 @@ func TestYoloFlagPropagation(t *testing.T) {
 	}{
 		{"claude", adapters.NewClaudeAdapter(adapters.WithBinary(stub)), "--dangerously-skip-permissions"},
 		{"codex", adapters.NewCodexAdapter(adapters.WithBinary(stub)), "--dangerously-bypass-approvals-and-sandbox"},
+		{"commandcode", adapters.NewCommandCodeCLIAdapter(adapters.WithBinary(stub)), "--yolo"},
 		{"opencode", adapters.NewOpenCodeAdapter(adapters.WithBinary(stub)), "--auto"},
 		{"agy", adapters.NewAgyAdapter(adapters.WithBinary(stub)), "--dangerously-skip-permissions"},
 		{"omp", adapters.NewOmpAdapter(adapters.WithBinary(stub)), "--plan-yolo"},
@@ -256,7 +258,7 @@ func TestDefaultRegistryContainsAllAdapters(t *testing.T) {
 	list := reg.List()
 	want := []string{
 		"agy", "agy-acp", "claude", "cline", "codex", "codex-acp",
-		"commandcode", "cursor", "dsh", "dsh-acp", "gemini", "goose",
+		"commandcode", "commandcode-acp", "cursor", "dsh", "dsh-acp", "gemini", "goose",
 		"grok", "kimi", "mock", "omp", "opencode", "opencode-acp", "pi", "qwen",
 	}
 	if len(list) != len(want) {
