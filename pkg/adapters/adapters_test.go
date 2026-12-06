@@ -119,6 +119,7 @@ printf '{"type":"result","result":""}\n'
 		"claude":   func() acp.Adapter { return adapters.NewClaudeAdapter(adapters.WithBinary(stub)) },
 		"codex":    func() acp.Adapter { return adapters.NewCodexAdapter(adapters.WithBinary(stub)) },
 		"dsh":      func() acp.Adapter { return adapters.NewDshAdapter(adapters.WithBinary(stub)) },
+		"grok":     func() acp.Adapter { return adapters.NewGrokAdapter(adapters.WithBinary(stub)) },
 		"omp":      func() acp.Adapter { return adapters.NewOmpAdapter(adapters.WithBinary(stub)) },
 		"opencode": func() acp.Adapter { return adapters.NewOpenCodeAdapter(adapters.WithBinary(stub)) },
 		"pi":       func() acp.Adapter { return adapters.NewPiAdapter(adapters.WithBinary(stub)) },
@@ -253,7 +254,11 @@ func TestYoloFlagPropagation(t *testing.T) {
 func TestDefaultRegistryContainsAllAdapters(t *testing.T) {
 	reg := adapters.DefaultRegistry()
 	list := reg.List()
-	want := []string{"agy", "agy-acp", "claude", "codex", "dsh", "mock", "omp", "opencode", "opencode-acp", "pi"}
+	want := []string{
+		"agy", "agy-acp", "claude", "cline", "codex", "codex-acp",
+		"commandcode", "cursor", "dsh", "dsh-acp", "gemini", "goose",
+		"grok", "kimi", "mock", "omp", "opencode", "opencode-acp", "pi", "qwen",
+	}
 	if len(list) != len(want) {
 		t.Fatalf("List len = %d, want %d (%v)", len(list), len(want), list)
 	}
