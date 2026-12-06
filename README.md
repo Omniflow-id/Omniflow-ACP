@@ -2,9 +2,10 @@
 
 Reference implementation, shared Go package (`pkg/acp`, `pkg/adapters`), and thin CLI testing harness (`cmd/acp-cli`) for unifying communication between Omniflow Go applications and AI coding agents behind one Agent Communication Protocol (ACP) contract.
 
-Supports **dual transports** behind the same `pkg/acp.Adapter` interface:
-- **`cli` transport:** non-interactive CLI wrappers for `agy`, `claude`, `codex`, `dsh`, `omp`, `opencode`, and `pi`.
-- **`acp-stdio` transport (Open-Standard ACP JSON-RPC 2.0 over stdio):** built-in native adapters for `agy-acp` (`agy acp --stdio`) and `opencode-acp` (`opencode acp`), plus `adapters.NewGenericACPAdapter` / `--acp-cmd` for any future CLI or bridge (`claude-code-acp`, `codex-acp`, etc.) as more agents adopt the open ACP standard.
+Supports **dual transports** behind the same `pkg/acp.Adapter` interface (20 built-in adapters):
+- **`cli` transport:** non-interactive CLI wrappers for `agy`, `claude`, `codex`, `dsh`, `grok`, `omp`, `opencode`, and `pi`.
+- **`acp-stdio` transport (Open-Standard ACP JSON-RPC 2.0 over stdio):** built-in adapters for `agy-acp`, `cline`, `codex-acp`, `commandcode`, `cursor`, `dsh-acp`, `gemini`, `goose`, `kimi`, `opencode-acp`, and `qwen`, plus `adapters.NewGenericACPAdapter` / `--acp-cmd` for any other ACP server.
+- **`mock` transport:** deterministic in-memory adapter for CI and smoke tests.
 
 ## Quick Start
 

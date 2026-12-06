@@ -52,6 +52,13 @@ func TestHelperACPServer(t *testing.T) {
 				},
 			})
 
+		case "authenticate":
+			writeMsg(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(msg.ID),
+				"result":  map[string]any{},
+			})
+
 		case "session/new":
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
@@ -293,4 +300,27 @@ func TestACPStdioCancellation(t *testing.T) {
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("ACP cancel took too long: %v", time.Since(start))
 	}
+}
+
+func TestACPStdioAuthMethodAndAltBins(t *testing.T) {
+	t.Setenv("GO_WANT_ACP_SERVER", "1")
+	a := adapters.NewCursorAdapter(
+		adapters.WithACPBinary("/nonexistent/cursor-agent"),
+		adapters.WithACPArgs("-test.run=TestHelperACPServer"),
+	)
+	// Missing binary should report unavailable cleanly.
+	if st := a.Doctor(context.Background()); st.Available {
+		t.Fatalf("expected unavailable when binary missing")
+	}
+
+	// Override with working test binary and verify authenticate(cursor_login) succeeds.
+	a2 := adapters.NewCursorAdapter(
+		adapters.WithACPBinary(os.Args[0]),
+		adapters.WithACPArgs("-test.run=TestHelperACPServer"),
+	)
+	sess, err := a2.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatalf("InitSession with AuthMethod failed: %v", err)
+	}
+	_ = a2.CloseSession(context.Background(), sess.ID)
 }

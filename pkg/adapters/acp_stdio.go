@@ -45,7 +45,10 @@ func WithACPArgs(args ...string) ACPStdioOption {
 type ACPStdioConfig struct {
 	Name         string
 	Binary       string
+	AltBins      []string
 	Args         []string
+	AuthMethod   string
+	ModelFlag    string
 	Capabilities acp.Capabilities
 }
 
@@ -78,13 +81,26 @@ func (a *ACPStdioAdapter) Capabilities() acp.Capabilities {
 	return a.cfg.Capabilities
 }
 
+func (a *ACPStdioAdapter) resolveBinary() (string, error) {
+	candidates := append([]string{a.cfg.Binary}, a.cfg.AltBins...)
+	for _, b := range candidates {
+		if strings.TrimSpace(b) == "" {
+			continue
+		}
+		if p, err := exec.LookPath(b); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("binary %q not found in PATH", a.cfg.Binary)
+}
+
 func (a *ACPStdioAdapter) Doctor(ctx context.Context) acp.HealthStatus {
-	path, err := exec.LookPath(a.cfg.Binary)
+	path, err := a.resolveBinary()
 	if err != nil {
 		return acp.HealthStatus{
 			Adapter:   a.cfg.Name,
 			Available: false,
-			Message:   fmt.Sprintf("binary %q not found in PATH", a.cfg.Binary),
+			Message:   err.Error(),
 			Error:     acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("binary %q not found", a.cfg.Binary), acp.ErrAdapterUnavailable),
 		}
 	}
@@ -133,11 +149,11 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		return nil, err
 	}
 
-	path, err := exec.LookPath(a.cfg.Binary)
+	path, err := a.resolveBinary()
 	if err != nil {
 		return nil, acp.NewError(
 			acp.CodeAdapterUnavailable,
-			fmt.Sprintf("binary %q not found in PATH", a.cfg.Binary),
+			err.Error(),
 			acp.ErrAdapterUnavailable,
 		)
 	}
@@ -151,7 +167,12 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		cwd = abs
 	}
 
-	proc, err := startACPProcess(ctx, path, a.cfg.Args, cwd, opts.Env)
+	args := append([]string(nil), a.cfg.Args...)
+	if strings.TrimSpace(opts.Model) != "" && strings.TrimSpace(a.cfg.ModelFlag) != "" {
+		args = append(args, a.cfg.ModelFlag, strings.TrimSpace(opts.Model))
+	}
+
+	proc, err := startACPProcess(ctx, path, args, cwd, opts.Env)
 	if err != nil {
 		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("failed to start %s: %v", a.cfg.Binary, err), acp.ErrAdapterUnavailable)
 	}
@@ -159,6 +180,15 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 	if _, err := proc.initialize(ctx); err != nil {
 		proc.close()
 		return nil, mapACPInitError(err)
+	}
+
+	if strings.TrimSpace(a.cfg.AuthMethod) != "" {
+		if _, err := proc.call(ctx, "authenticate", map[string]any{
+			"methodId": a.cfg.AuthMethod,
+		}); err != nil {
+			proc.close()
+			return nil, mapACPInitError(err)
+		}
 	}
 
 	var sessionID string

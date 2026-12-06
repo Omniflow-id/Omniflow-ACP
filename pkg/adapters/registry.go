@@ -7,19 +7,35 @@ import (
 )
 
 // DefaultRegistry returns a Registry populated with all built-in Omniflow-ACP
-// adapters: mock, CLI wrappers (agy, claude, codex, dsh, omp, opencode, pi),
-// and native Open-Standard ACP stdio adapters (agy-acp, opencode-acp).
+// adapters: mock, CLI wrappers, and Open-Standard ACP JSON-RPC 2.0 stdio adapters.
 func DefaultRegistry() *acp.Registry {
 	reg := acp.NewRegistry()
+
+	// Built-in testing adapter
 	reg.MustRegister(NewMockAdapter(10 * time.Millisecond))
+
+	// CLI non-interactive wrappers
 	reg.MustRegister(NewAgyAdapter())
-	reg.MustRegister(NewAgyACPAdapter())
 	reg.MustRegister(NewClaudeAdapter())
 	reg.MustRegister(NewCodexAdapter())
 	reg.MustRegister(NewDshAdapter())
+	reg.MustRegister(NewGrokAdapter())
 	reg.MustRegister(NewOmpAdapter())
 	reg.MustRegister(NewOpenCodeAdapter())
-	reg.MustRegister(NewOpenCodeACPAdapter())
 	reg.MustRegister(NewPiAdapter())
+
+	// Open-Standard ACP JSON-RPC 2.0 stdio adapters
+	reg.MustRegister(NewAgyACPAdapter())
+	reg.MustRegister(NewClineAdapter())
+	reg.MustRegister(NewCodexACPAdapter())
+	reg.MustRegister(NewCommandCodeAdapter())
+	reg.MustRegister(NewCursorAdapter())
+	reg.MustRegister(NewDshACPAdapter())
+	reg.MustRegister(NewGeminiAdapter())
+	reg.MustRegister(NewGooseAdapter())
+	reg.MustRegister(NewKimiAdapter())
+	reg.MustRegister(NewOpenCodeACPAdapter())
+	reg.MustRegister(NewQwenAdapter())
+
 	return reg
 }
