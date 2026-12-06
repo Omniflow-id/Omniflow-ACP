@@ -70,7 +70,8 @@ Usage:
   acp-cli inspect --adapter <name> [flags] "<prompt>"
 
 Flags for run / inspect:
-  --adapter <name>      Target adapter (mock, claude, codex, opencode, agy, pi, omp, dsh)
+  --adapter <name>      Target adapter (mock, agy, agy-acp, claude, codex, dsh, omp, opencode, opencode-acp, pi)
+  --acp-cmd <command>   Run any Open-Standard ACP stdio server directly (e.g. "codex-acp" or "agy acp --stdio")
   --cwd <dir>           Working directory for the session
   --model <model>       Override model name
   --session <id>        Resume an existing session ID
@@ -101,11 +102,16 @@ func cmdAdapters(args []string, reg *acp.Registry, stdout, stderr io.Writer) int
 	}
 
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ADAPTER\tSTREAMING\tRESUME\tAPPROVAL\tSTRUCTURED\tYOLO")
+	fmt.Fprintln(tw, "ADAPTER\tTRANSPORT\tSTREAMING\tRESUME\tAPPROVAL\tSTRUCTURED\tYOLO")
 	for _, info := range infos {
 		c := info.Capabilities
-		fmt.Fprintf(tw, "%s\t%t\t%t\t%t\t%t\t%t\n",
+		transport := string(c.Transport)
+		if transport == "" {
+			transport = "cli"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%t\t%t\t%t\t%t\t%t\n",
 			info.Name,
+			transport,
 			c.SupportsStreaming,
 			c.SupportsSessionResume,
 			c.SupportsToolApproval,
@@ -164,6 +170,7 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 	fs.SetOutput(stderr)
 
 	adapterName := fs.String("adapter", "", "adapter name")
+	acpCmd := fs.String("acp-cmd", "", "generic Open-Standard ACP stdio server command (binary and args)")
 	workDir := fs.String("cwd", "", "working directory")
 	model := fs.String("model", "", "model override")
 	sessionID := fs.String("session", "", "existing session ID to resume")
@@ -176,8 +183,12 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*adapterName) == "" {
-		fmt.Fprintln(stderr, "error: --adapter is required")
+	if strings.TrimSpace(*adapterName) == "" && strings.TrimSpace(*acpCmd) == "" {
+		fmt.Fprintln(stderr, "error: --adapter or --acp-cmd is required")
+		return 2
+	}
+	if strings.TrimSpace(*adapterName) != "" && strings.TrimSpace(*acpCmd) != "" {
+		fmt.Fprintln(stderr, "error: --adapter and --acp-cmd are mutually exclusive")
 		return 2
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -190,10 +201,19 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		return 2
 	}
 
-	ad, err := reg.Get(*adapterName)
-	if err != nil {
-		writeCLIError(err, *asJSON || inspect, stdout, stderr)
-		return 1
+	var (
+		ad  acp.Adapter
+		err error
+	)
+	if strings.TrimSpace(*acpCmd) != "" {
+		fields := strings.Fields(*acpCmd)
+		ad = adapters.NewGenericACPAdapter("custom-acp", fields[0], fields[1:]...)
+	} else {
+		ad, err = reg.Get(*adapterName)
+		if err != nil {
+			writeCLIError(err, *asJSON || inspect, stdout, stderr)
+			return 1
+		}
 	}
 
 	runCtx := ctx

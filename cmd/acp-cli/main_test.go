@@ -28,8 +28,8 @@ func TestCLIAdaptersAndDoctorJSON(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &infos); err != nil {
 			t.Fatalf("invalid JSON from adapters --json: %v\n%s", err, out.String())
 		}
-		if len(infos) != 8 {
-			t.Fatalf("expected 8 adapters, got %d", len(infos))
+		if len(infos) != 10 {
+			t.Fatalf("expected 10 adapters, got %d", len(infos))
 		}
 	})
 
@@ -43,8 +43,8 @@ func TestCLIAdaptersAndDoctorJSON(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &statuses); err != nil {
 			t.Fatalf("invalid JSON from doctor --json: %v\n%s", err, out.String())
 		}
-		if len(statuses) != 8 {
-			t.Fatalf("expected 8 health statuses, got %d", len(statuses))
+		if len(statuses) != 10 {
+			t.Fatalf("expected 10 health statuses, got %d", len(statuses))
 		}
 	})
 }

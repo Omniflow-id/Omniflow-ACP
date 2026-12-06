@@ -37,3 +37,12 @@ Setiap invariant punya ID unik, satu kalimat aturan, dan cara verifikasinya.
   - *Check:* CLI integration test dengan parsing `encoding/json` pada stdout.
 - **ACP-CLI-003:** `acp-cli` hanya memanggil kontrak `pkg/acp` dan registry adapter; tidak ada pemanggilan `os/exec` langsung di `cmd/acp-cli`.
   - *Check:* static check / unit test import inspection.
+
+## Open-Standard ACP JSON-RPC 2.0 Stdio Transport
+
+- **ACP-STDIO-001:** Adapter berbasis `acp-stdio` wajib melakukan handshake `initialize` (JSON-RPC 2.0, `protocolVersion: 1`) sebelum `session/new` atau `session/load`, dan menormalkan notifikasi `session/update` ke `acp.Event` yang lulus suite conformance yang sama.
+  - *Check:* conformance test + stub JSON-RPC 2.0 ACP server test.
+- **ACP-STDIO-002:** Ketika server ACP mengirim request `session/request_permission`, adapter wajib memancarkan `tool.approval_required`, lalu merespons secara deterministik: memilih opsi allow jika `PermissionModeAuto` (`--yolo`) atau `ApprovalHandler` mengizinkan, dan mengembalikan `cancelled` pada mode default aman tanpa menggantung.
+  - *Check:* unit test bidirectional permission handling (default vs `--yolo` vs custom `ApprovalHandler`).
+- **ACP-STDIO-003:** `Cancel` dan `CloseSession` pada adapter `acp-stdio` wajib mengirim `session/cancel` (bila sesi aktif) dan menghentikan proses server beserta process group-nya tanpa leak atau zombie.
+  - *Check:* integration/unit test dengan stub ACP server yang lambat.

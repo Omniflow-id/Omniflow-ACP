@@ -253,7 +253,7 @@ func TestYoloFlagPropagation(t *testing.T) {
 func TestDefaultRegistryContainsAllAdapters(t *testing.T) {
 	reg := adapters.DefaultRegistry()
 	list := reg.List()
-	want := []string{"agy", "claude", "codex", "dsh", "mock", "omp", "opencode", "pi"}
+	want := []string{"agy", "agy-acp", "claude", "codex", "dsh", "mock", "omp", "opencode", "opencode-acp", "pi"}
 	if len(list) != len(want) {
 		t.Fatalf("List len = %d, want %d (%v)", len(list), len(want), list)
 	}

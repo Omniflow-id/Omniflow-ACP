@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
@@ -40,13 +41,36 @@ const (
 	PermissionModeAuto    PermissionMode = "auto"
 )
 
+// Transport identifies how an adapter communicates with its backend agent.
+type Transport string
+
+const (
+	TransportCLI      Transport = "cli"
+	TransportACPStdio Transport = "acp-stdio"
+	TransportMock     Transport = "mock"
+)
+
+// ApprovalDecision is returned by an ApprovalHandler when an agent requests
+// permission to execute a tool over a bidirectional transport (e.g. acp-stdio).
+type ApprovalDecision string
+
+const (
+	ApprovalDeny        ApprovalDecision = "deny"
+	ApprovalAllowOnce   ApprovalDecision = "allow_once"
+	ApprovalAllowAlways ApprovalDecision = "allow_always"
+)
+
+// ApprovalHandler decides whether to approve a tool call requested by an agent.
+type ApprovalHandler func(ctx context.Context, tool ToolCallPayload) ApprovalDecision
+
 // Capabilities declares which optional features an adapter supports.
 type Capabilities struct {
-	SupportsStreaming        bool `json:"supports_streaming"`
-	SupportsSessionResume    bool `json:"supports_session_resume"`
-	SupportsToolApproval     bool `json:"supports_tool_approval"`
-	SupportsStructuredOutput bool `json:"supports_structured_output"`
-	SupportsAutoApprove      bool `json:"supports_auto_approve"`
+	Transport                Transport `json:"transport,omitempty"`
+	SupportsStreaming        bool      `json:"supports_streaming"`
+	SupportsSessionResume    bool      `json:"supports_session_resume"`
+	SupportsToolApproval     bool      `json:"supports_tool_approval"`
+	SupportsStructuredOutput bool      `json:"supports_structured_output"`
+	SupportsAutoApprove      bool      `json:"supports_auto_approve"`
 }
 
 // SessionOptions configures a new or resumed ACP session.
@@ -72,13 +96,14 @@ type Session struct {
 
 // Request represents a single prompt turn sent to an adapter session.
 type Request struct {
-	Prompt         string            `json:"prompt"`
-	WorkDir        string            `json:"work_dir,omitempty"`
-	Model          string            `json:"model,omitempty"`
-	PermissionMode PermissionMode    `json:"permission_mode,omitempty"`
-	JSONSchema     string            `json:"json_schema,omitempty"`
-	Env            map[string]string `json:"env,omitempty"`
-	Metadata       map[string]string `json:"metadata,omitempty"`
+	Prompt          string            `json:"prompt"`
+	WorkDir         string            `json:"work_dir,omitempty"`
+	Model           string            `json:"model,omitempty"`
+	PermissionMode  PermissionMode    `json:"permission_mode,omitempty"`
+	JSONSchema      string            `json:"json_schema,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
+	ApprovalHandler ApprovalHandler   `json:"-"`
 }
 
 // ToolCallPayload describes a tool invocation or approval prompt emitted by an agent.

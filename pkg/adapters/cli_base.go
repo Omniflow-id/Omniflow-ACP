@@ -68,6 +68,9 @@ func NewCLIAdapter(cfg CLIAdapterConfig) *CLIAdapter {
 	if len(cfg.VersionArgs) == 0 {
 		cfg.VersionArgs = []string{"--version"}
 	}
+	if cfg.Capabilities.Transport == "" {
+		cfg.Capabilities.Transport = acp.TransportCLI
+	}
 	return &CLIAdapter{
 		cfg:      cfg,
 		sessions: make(map[string]*sessionState),
