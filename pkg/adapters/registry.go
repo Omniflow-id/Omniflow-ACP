@@ -38,5 +38,9 @@ func DefaultRegistry() *acp.Registry {
 	reg.MustRegister(NewOpenCodeACPAdapter())
 	reg.MustRegister(NewQwenAdapter())
 
+	// BYOK HTTP streaming adapters (OpenAI / Anthropic compatible)
+	reg.MustRegister(NewAnthropicCompatAdapter())
+	reg.MustRegister(NewOpenAICompatAdapter())
+
 	return reg
 }

@@ -257,9 +257,9 @@ func TestDefaultRegistryContainsAllAdapters(t *testing.T) {
 	reg := adapters.DefaultRegistry()
 	list := reg.List()
 	want := []string{
-		"agy", "agy-acp", "claude", "cline", "codex", "codex-acp",
+		"agy", "agy-acp", "anthropic-compat", "claude", "cline", "codex", "codex-acp",
 		"commandcode", "commandcode-acp", "cursor", "dsh", "dsh-acp", "gemini", "goose",
-		"grok", "kimi", "mock", "omp", "opencode", "opencode-acp", "pi", "qwen",
+		"grok", "kimi", "mock", "omp", "openai-compat", "opencode", "opencode-acp", "pi", "qwen",
 	}
 	if len(list) != len(want) {
 		t.Fatalf("List len = %d, want %d (%v)", len(list), len(want), list)
