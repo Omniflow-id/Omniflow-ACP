@@ -1,0 +1,408 @@
+package adapters
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
+)
+
+// Option configures a CLI adapter instance.
+type Option func(*CLIAdapterConfig)
+
+// WithBinary overrides the executable name or path used by the adapter.
+func WithBinary(binary string) Option {
+	return func(cfg *CLIAdapterConfig) {
+		if strings.TrimSpace(binary) != "" {
+			cfg.Binary = binary
+		}
+	}
+}
+
+// CommandSpec describes how to invoke a CLI binary for a single ACP request.
+type CommandSpec struct {
+	Args     []string
+	Stdin    string
+	ExtraEnv []string
+	Cleanup  func()
+}
+
+// CLIAdapterConfig parameterizes a subprocess-backed ACP adapter.
+type CLIAdapterConfig struct {
+	Name         string
+	Binary       string
+	VersionArgs  []string
+	Capabilities acp.Capabilities
+	BuildCommand func(session *acp.Session, req acp.Request) (CommandSpec, error)
+	ParseLine    func(sessionID string, line []byte) []acp.Event
+}
+
+type sessionState struct {
+	session *acp.Session
+	cancel  context.CancelFunc
+	closed  bool
+}
+
+// CLIAdapter implements acp.Adapter by wrapping an external CLI tool with
+// process-group cancellation, stderr error mapping, and unified event streaming.
+type CLIAdapter struct {
+	cfg CLIAdapterConfig
+
+	mu       sync.Mutex
+	sessions map[string]*sessionState
+}
+
+// NewCLIAdapter constructs a CLI-backed adapter from cfg.
+func NewCLIAdapter(cfg CLIAdapterConfig) *CLIAdapter {
+	if cfg.ParseLine == nil {
+		cfg.ParseLine = ParseGenericStreamLine
+	}
+	if len(cfg.VersionArgs) == 0 {
+		cfg.VersionArgs = []string{"--version"}
+	}
+	return &CLIAdapter{
+		cfg:      cfg,
+		sessions: make(map[string]*sessionState),
+	}
+}
+
+func (a *CLIAdapter) Name() string {
+	return a.cfg.Name
+}
+
+func (a *CLIAdapter) Capabilities() acp.Capabilities {
+	return a.cfg.Capabilities
+}
+
+func (a *CLIAdapter) Doctor(ctx context.Context) acp.HealthStatus {
+	path, err := exec.LookPath(a.cfg.Binary)
+	if err != nil {
+		return acp.HealthStatus{
+			Adapter:   a.cfg.Name,
+			Available: false,
+			Message:   fmt.Sprintf("binary %q not found in PATH", a.cfg.Binary),
+			Error:     acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("binary %q not found", a.cfg.Binary), acp.ErrAdapterUnavailable),
+		}
+	}
+
+	vCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(vCtx, path, a.cfg.VersionArgs...)
+	configureProcessGroup(cmd)
+	out, vErr := cmd.CombinedOutput()
+	version := firstNonEmptyLine(string(out))
+	if vErr != nil && version == "" {
+		return acp.HealthStatus{
+			Adapter:    a.cfg.Name,
+			Available:  true,
+			BinaryPath: path,
+			Message:    "binary found (version probe returned non-zero)",
+		}
+	}
+
+	return acp.HealthStatus{
+		Adapter:    a.cfg.Name,
+		Available:  true,
+		BinaryPath: path,
+		Version:    version,
+		Message:    "ready",
+	}
+}
+
+func (a *CLIAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (*acp.Session, error) {
+	if err := acp.ValidateSessionOptions(a.cfg.Capabilities, opts); err != nil {
+		return nil, err
+	}
+
+	id := strings.TrimSpace(opts.SessionID)
+	resumed := id != ""
+	if id == "" {
+		id = acp.NewSessionID(a.cfg.Name)
+	}
+
+	sess := &acp.Session{
+		ID:        id,
+		Adapter:   a.cfg.Name,
+		Resumed:   resumed,
+		WorkDir:   opts.WorkDir,
+		Model:     opts.Model,
+		CreatedAt: time.Now().UTC(),
+		Metadata:  cloneMap(opts.Metadata),
+	}
+
+	a.mu.Lock()
+	a.sessions[id] = &sessionState{session: sess}
+	a.mu.Unlock()
+
+	return sess, nil
+}
+
+func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req acp.Request) (<-chan acp.Event, error) {
+	if err := acp.ValidateRequest(a.cfg.Capabilities, session, req); err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	st, ok := a.sessions[session.ID]
+	if ok && st.closed {
+		a.mu.Unlock()
+		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+	}
+	if !ok {
+		st = &sessionState{session: session}
+		a.sessions[session.ID] = st
+	}
+	a.mu.Unlock()
+
+	binPath, err := exec.LookPath(a.cfg.Binary)
+	if err != nil {
+		return nil, acp.NewError(
+			acp.CodeAdapterUnavailable,
+			fmt.Sprintf("binary %q not found in PATH", a.cfg.Binary),
+			acp.ErrAdapterUnavailable,
+		)
+	}
+
+	spec, err := a.cfg.BuildCommand(session, req)
+	if err != nil {
+		return nil, err
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	a.mu.Lock()
+	if st.closed {
+		a.mu.Unlock()
+		cancel()
+		if spec.Cleanup != nil {
+			spec.Cleanup()
+		}
+		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+	}
+	st.cancel = cancel
+	a.mu.Unlock()
+
+	cmd := exec.Command(binPath, spec.Args...)
+	configureProcessGroup(cmd)
+
+	workDir := req.WorkDir
+	if workDir == "" {
+		workDir = session.WorkDir
+	}
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+
+	if len(req.Env) > 0 || len(spec.ExtraEnv) > 0 {
+		env := os.Environ()
+		for k, v := range req.Env {
+			env = append(env, fmt.Sprintf("%s=%s", k, v))
+		}
+		env = append(env, spec.ExtraEnv...)
+		cmd.Env = env
+	}
+
+	if spec.Stdin != "" {
+		cmd.Stdin = strings.NewReader(spec.Stdin)
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		if spec.Cleanup != nil {
+			spec.Cleanup()
+		}
+		return nil, acp.NewError(acp.CodeInternal, "failed to open stdout pipe", err)
+	}
+
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		if spec.Cleanup != nil {
+			spec.Cleanup()
+		}
+		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("failed to start %s: %v", a.cfg.Binary, err), acp.ErrAdapterUnavailable)
+	}
+
+	ch := make(chan acp.Event, 32)
+
+	go func() {
+		defer close(ch)
+		defer cancel()
+		if spec.Cleanup != nil {
+			defer spec.Cleanup()
+		}
+		defer func() {
+			a.mu.Lock()
+			if cur, exists := a.sessions[session.ID]; exists && cur == st {
+				cur.cancel = nil
+			}
+			a.mu.Unlock()
+		}()
+
+		// Kill the entire process group if the context is cancelled.
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-runCtx.Done():
+				killProcessGroup(cmd)
+			case <-stopWatch:
+			}
+		}()
+
+		scanner := bufio.NewScanner(stdout)
+		// Allow large JSON lines (up to 4 MiB).
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+		var terminalSent bool
+		for scanner.Scan() {
+			events := a.cfg.ParseLine(session.ID, scanner.Bytes())
+			for _, ev := range events {
+				if !ev.Type.Valid() {
+					continue
+				}
+				if ev.SessionID == "" {
+					ev.SessionID = session.ID
+				}
+				if ev.Timestamp.IsZero() {
+					ev.Timestamp = time.Now().UTC()
+				}
+				if ev.Type.Terminal() {
+					if terminalSent {
+						continue
+					}
+					terminalSent = true
+				}
+				ch <- ev
+			}
+		}
+
+		waitErr := cmd.Wait()
+		close(stopWatch)
+
+		if terminalSent {
+			return
+		}
+
+		if runCtx.Err() != nil {
+			code := acp.CodeTimeout
+			msg := "request canceled or timed out"
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				msg = "request timed out"
+			}
+			ch <- acp.Event{
+				Type:      acp.EventError,
+				SessionID: session.ID,
+				Timestamp: time.Now().UTC(),
+				Error:     acp.NewError(code, msg, acp.ErrTimeout),
+			}
+			return
+		}
+
+		if waitErr != nil {
+			stderrStr := strings.TrimSpace(stderrBuf.String())
+			acpErr := classifyProcessError(waitErr, stderrStr)
+			ch <- acp.Event{
+				Type:      acp.EventError,
+				SessionID: session.ID,
+				Timestamp: time.Now().UTC(),
+				Error:     acpErr,
+			}
+			return
+		}
+
+		ch <- acp.Event{
+			Type:      acp.EventSessionCompleted,
+			SessionID: session.ID,
+			Timestamp: time.Now().UTC(),
+		}
+	}()
+
+	return ch, nil
+}
+
+func (a *CLIAdapter) Cancel(ctx context.Context, sessionID string) error {
+	a.mu.Lock()
+	st, ok := a.sessions[sessionID]
+	var cancel context.CancelFunc
+	if ok {
+		cancel = st.cancel
+	}
+	a.mu.Unlock()
+
+	if !ok {
+		return acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", sessionID), acp.ErrSessionNotFound)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+func (a *CLIAdapter) CloseSession(ctx context.Context, sessionID string) error {
+	a.mu.Lock()
+	st, ok := a.sessions[sessionID]
+	var cancel context.CancelFunc
+	if ok {
+		st.closed = true
+		cancel = st.cancel
+		st.cancel = nil
+	}
+	a.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+func classifyProcessError(waitErr error, stderr string) *acp.Error {
+	if looksLikeAuthError(stderr) {
+		return acp.NewError(acp.CodeAuthFailed, stderr, acp.ErrAuthFailed)
+	}
+	msg := waitErr.Error()
+	if stderr != "" {
+		msg = fmt.Sprintf("%s: %s", waitErr.Error(), stderr)
+	}
+	return acp.NewError(acp.CodeInternal, msg, waitErr)
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func cloneMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func resolveModel(session *acp.Session, req acp.Request) string {
+	if strings.TrimSpace(req.Model) != "" {
+		return strings.TrimSpace(req.Model)
+	}
+	if session != nil && strings.TrimSpace(session.Model) != "" {
+		return strings.TrimSpace(session.Model)
+	}
+	return ""
+}

@@ -1,0 +1,125 @@
+package acp
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// EventType enumerates all valid ACP stream event types.
+type EventType string
+
+const (
+	EventMessageDelta         EventType = "message.delta"
+	EventToolCall             EventType = "tool.call"
+	EventToolApprovalRequired EventType = "tool.approval_required"
+	EventSessionCompleted     EventType = "session.completed"
+	EventError                EventType = "error"
+)
+
+// Valid reports whether t is a recognized ACP event type.
+func (t EventType) Valid() bool {
+	switch t {
+	case EventMessageDelta, EventToolCall, EventToolApprovalRequired, EventSessionCompleted, EventError:
+		return true
+	default:
+		return false
+	}
+}
+
+// Terminal reports whether t ends an event stream.
+func (t EventType) Terminal() bool {
+	return t == EventSessionCompleted || t == EventError
+}
+
+// PermissionMode controls how an adapter configures tool approval behavior.
+type PermissionMode string
+
+const (
+	PermissionModeDefault PermissionMode = ""
+	PermissionModePlan    PermissionMode = "plan"
+	PermissionModeAuto    PermissionMode = "auto"
+)
+
+// Capabilities declares which optional features an adapter supports.
+type Capabilities struct {
+	SupportsStreaming        bool `json:"supports_streaming"`
+	SupportsSessionResume    bool `json:"supports_session_resume"`
+	SupportsToolApproval     bool `json:"supports_tool_approval"`
+	SupportsStructuredOutput bool `json:"supports_structured_output"`
+	SupportsAutoApprove      bool `json:"supports_auto_approve"`
+}
+
+// SessionOptions configures a new or resumed ACP session.
+type SessionOptions struct {
+	// SessionID optionally resumes an existing backend session when non-empty.
+	SessionID string            `json:"session_id,omitempty"`
+	WorkDir   string            `json:"work_dir,omitempty"`
+	Model     string            `json:"model,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+}
+
+// Session represents an initialized ACP session bound to an adapter.
+type Session struct {
+	ID        string            `json:"id"`
+	Adapter   string            `json:"adapter"`
+	Resumed   bool              `json:"resumed,omitempty"`
+	WorkDir   string            `json:"work_dir,omitempty"`
+	Model     string            `json:"model,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+}
+
+// Request represents a single prompt turn sent to an adapter session.
+type Request struct {
+	Prompt         string            `json:"prompt"`
+	WorkDir        string            `json:"work_dir,omitempty"`
+	Model          string            `json:"model,omitempty"`
+	PermissionMode PermissionMode    `json:"permission_mode,omitempty"`
+	JSONSchema     string            `json:"json_schema,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+}
+
+// ToolCallPayload describes a tool invocation or approval prompt emitted by an agent.
+type ToolCallPayload struct {
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Reason    string          `json:"reason,omitempty"`
+}
+
+// Usage captures optional token/cost metadata emitted on completion.
+type Usage struct {
+	InputTokens  int     `json:"input_tokens,omitempty"`
+	OutputTokens int     `json:"output_tokens,omitempty"`
+	CostUSD      float64 `json:"cost_usd,omitempty"`
+}
+
+// Event is a single item on the unified ACP event stream.
+type Event struct {
+	Type      EventType        `json:"type"`
+	SessionID string           `json:"session_id"`
+	Timestamp time.Time        `json:"timestamp"`
+	Text      string           `json:"text,omitempty"`
+	ToolCall  *ToolCallPayload `json:"tool_call,omitempty"`
+	Error     *Error           `json:"error,omitempty"`
+	Usage     *Usage           `json:"usage,omitempty"`
+	Raw       json.RawMessage  `json:"raw,omitempty"`
+}
+
+// HealthStatus reports local readiness of an adapter for `acp-cli doctor`.
+type HealthStatus struct {
+	Adapter    string `json:"adapter"`
+	Available  bool   `json:"available"`
+	BinaryPath string `json:"binary_path,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Message    string `json:"message,omitempty"`
+	Error      *Error `json:"error,omitempty"`
+}
+
+// AdapterInfo summarizes a registered adapter and its declared capabilities.
+type AdapterInfo struct {
+	Name         string       `json:"name"`
+	Capabilities Capabilities `json:"capabilities"`
+}
