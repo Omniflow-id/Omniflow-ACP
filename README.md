@@ -32,6 +32,9 @@ acp-cli adapters
 # Start local HTTP + SSE sidecar gateway (for Web / Tauri / Electron / TS / Python / Rust apps)
 acp-cli serve --addr 127.0.0.1:8787
 
+# Expose all 24 adapters as an MCP server (JSON-RPC 2.0 over stdio)
+acp-cli mcp-serve
+
 # Check local readiness (runs live ACP v1 initialize handshake for ACP servers)
 acp-cli doctor --available-only
 
@@ -95,8 +98,67 @@ Endpoints:
 - `GET /v1/doctor?available_only=true`
 - `POST /v1/sessions` — `{"adapter":"opencode-acp","work_dir":"."}`
 - `POST /v1/sessions/{id}/prompt` — streams `text/event-stream` (`?stream=false` for JSON)
+- `POST /v1/sessions/{id}/approvals/{callId}` — resolve an interactive tool approval
 - `POST /v1/sessions/{id}/cancel`
 - `DELETE /v1/sessions/{id}`
+
+### Interactive Tool Approval
+
+When an ACP agent requests permission to run a tool, the gateway emits a
+`tool.approval_required` SSE event and (with `interactive_approval` enabled)
+waits for a decision from your frontend before resuming the stream.
+
+```bash
+# Enable interactive approval for this prompt (ignored in "auto"/yolo mode)
+curl -N -X POST http://127.0.0.1:8787/v1/sessions/$SID/prompt \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"run the tests","interactive_approval":true}'
+
+# ... the SSE stream emits: event: tool.approval_required (data contains tool_call.id) ...
+
+# Allow once / allow always / deny for that tool call
+curl -X POST http://127.0.0.1:8787/v1/sessions/$SID/approvals/$CALL_ID \
+  -H 'Content-Type: application/json' \
+  -d '{"decision":"allow_once"}'
+```
+
+Decisions are `allow_once`, `allow_always`, or `deny`. `interactive_approval`
+defaults to `false`, preserving the previous auto-deny behaviour. A pending
+approval is released (as `deny`) if the session is deleted or the client
+disconnects, so the stream never deadlocks.
+
+## MCP Server (`acp-cli mcp-serve`)
+
+```bash
+acp-cli mcp-serve
+```
+
+Runs an MCP (Model Context Protocol, protocol version `2024-11-05`) server over
+newline-delimited JSON-RPC 2.0 on stdio, letting MCP clients (Claude,
+Antigravity, Cursor, OpenCode, etc.) call any of the 24 adapters as tools. All
+diagnostics go to `stderr`; `stdout` carries only JSON-RPC.
+
+Supported methods: `initialize`, `notifications/initialized`, `ping`,
+`tools/list`, `tools/call`.
+
+Tools exposed:
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `acp_adapters` | — | Registered adapters + capabilities |
+| `acp_doctor` | `available_only?: bool` | `DoctorAll` health statuses |
+| `acp_run` | `adapter`, `prompt`, `work_dir?`, `model?`, `yolo?`, `timeout_sec?` | Text, `usage`, `session_id` (or structured error) |
+| `acp_compare` | `adapters: string[]`, `prompt`, `work_dir?`, `yolo?`, `timeout_sec?` | Parallel results array + per-adapter duration |
+
+Example MCP client config (stdio transport):
+
+```json
+{
+  "mcpServers": {
+    "omniflow-acp": { "command": "acp-cli", "args": ["mcp-serve"] }
+  }
+}
+```
 
 ## Go Library Usage
 
@@ -145,6 +207,26 @@ res, err := router.Execute(ctx, acp.SessionOptions{WorkDir: "."}, acp.Request{
 ```
 
 See [examples/basic/main.go](examples/basic/main.go) and [docs/creating-an-adapter.md](docs/creating-an-adapter.md).
+
+## Live Adapter Smoke Test (opt-in)
+
+The default `go test ./...` run is 100% offline. To exercise the real agent
+parsers against binaries installed on your machine, opt in explicitly:
+
+```bash
+# Probe every local adapter that Doctor reports as available
+ACP_LIVE=1 go test -v ./pkg/adapters -run TestLiveAdaptersSmoke
+
+# Or target specific adapters
+ACP_LIVE=1 ACP_LIVE_ADAPTERS=agy-acp,opencode-acp,claude \
+  go test -v ./pkg/adapters -run TestLiveAdaptersSmoke
+```
+
+Each adapter is sent a short read-only prompt (`"Reply with exactly one word: PONG"`)
+with a 45s timeout; the test asserts at least one non-empty `message.delta` and
+exactly one `session.completed`. The `mock`, `openai-compat`, and
+`anthropic-compat` adapters are excluded by default (no meaningful binary / paid
+API keys).
 
 ## Contributing & License
 
