@@ -47,6 +47,56 @@ func TestCLIAdaptersAndDoctorJSON(t *testing.T) {
 			t.Fatalf("expected 20 health statuses, got %d", len(statuses))
 		}
 	})
+
+	t.Run("doctor_available_only", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		code := runCLI(context.Background(), []string{"doctor", "--available-only", "--json"}, reg, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr=%s", code, errBuf.String())
+		}
+		var statuses []acp.HealthStatus
+		if err := json.Unmarshal(out.Bytes(), &statuses); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if len(statuses) == 0 {
+			t.Fatalf("expected at least mock adapter to be available")
+		}
+		for _, st := range statuses {
+			if !st.Available {
+				t.Errorf("unavailable adapter %q leaked into --available-only", st.Adapter)
+			}
+		}
+	})
+
+	t.Run("models_mock_json", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		code := runCLI(context.Background(), []string{"models", "--adapter", "mock", "--json"}, reg, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr=%s", code, errBuf.String())
+		}
+		var models []acp.ModelInfo
+		if err := json.Unmarshal(out.Bytes(), &models); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if len(models) != 2 {
+			t.Fatalf("expected 2 mock models, got %d", len(models))
+		}
+	})
+
+	t.Run("compare_mock_and_missing", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		code := runCLI(context.Background(), []string{"compare", "--adapters", "mock,missing", "--json", "halo"}, reg, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr=%s", code, errBuf.String())
+		}
+		var items []compareItem
+		if err := json.Unmarshal(out.Bytes(), &items); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+		}
+		if len(items) != 2 || !items[0].OK || items[1].OK {
+			t.Fatalf("unexpected compare results: %+v", items)
+		}
+	})
 }
 
 func TestCLIRunAndInspectMock(t *testing.T) {

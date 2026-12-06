@@ -32,3 +32,7 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Built acp-cli binary
+/acp-cli
+/acp-cli.exe

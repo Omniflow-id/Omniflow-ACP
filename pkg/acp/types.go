@@ -73,14 +73,39 @@ type Capabilities struct {
 	SupportsAutoApprove      bool      `json:"supports_auto_approve"`
 }
 
+// MCPServer describes an MCP server attached to an ACP session (passed in
+// `session/new` / `session/load` for Open-Standard ACP servers).
+type MCPServer struct {
+	Name    string            `json:"name"`
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	URL     string            `json:"url,omitempty"`
+}
+
+// ModelInfo describes a model advertised by an adapter.
+type ModelInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Current     bool   `json:"current,omitempty"`
+}
+
+// ModelLister is an optional interface implemented by adapters that can
+// enumerate available models dynamically (e.g. Open-Standard ACP servers).
+type ModelLister interface {
+	ListModels(ctx context.Context) ([]ModelInfo, error)
+}
+
 // SessionOptions configures a new or resumed ACP session.
 type SessionOptions struct {
 	// SessionID optionally resumes an existing backend session when non-empty.
-	SessionID string            `json:"session_id,omitempty"`
-	WorkDir   string            `json:"work_dir,omitempty"`
-	Model     string            `json:"model,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	SessionID  string            `json:"session_id,omitempty"`
+	WorkDir    string            `json:"work_dir,omitempty"`
+	Model      string            `json:"model,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	MCPServers []MCPServer       `json:"mcp_servers,omitempty"`
 }
 
 // Session represents an initialized ACP session bound to an adapter.
@@ -97,6 +122,8 @@ type Session struct {
 // Request represents a single prompt turn sent to an adapter session.
 type Request struct {
 	Prompt          string            `json:"prompt"`
+	SystemPrompt    string            `json:"system_prompt,omitempty"`
+	Images          []string          `json:"images,omitempty"`
 	WorkDir         string            `json:"work_dir,omitempty"`
 	Model           string            `json:"model,omitempty"`
 	PermissionMode  PermissionMode    `json:"permission_mode,omitempty"`
@@ -116,9 +143,11 @@ type ToolCallPayload struct {
 
 // Usage captures optional token/cost metadata emitted on completion.
 type Usage struct {
-	InputTokens  int     `json:"input_tokens,omitempty"`
-	OutputTokens int     `json:"output_tokens,omitempty"`
-	CostUSD      float64 `json:"cost_usd,omitempty"`
+	InputTokens      int     `json:"input_tokens,omitempty"`
+	OutputTokens     int     `json:"output_tokens,omitempty"`
+	CacheReadTokens  int     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int     `json:"cache_write_tokens,omitempty"`
+	CostUSD          float64 `json:"cost_usd,omitempty"`
 }
 
 // Event is a single item on the unified ACP event stream.

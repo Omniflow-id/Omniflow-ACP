@@ -177,7 +177,8 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("failed to start %s: %v", a.cfg.Binary, err), acp.ErrAdapterUnavailable)
 	}
 
-	if _, err := proc.initialize(ctx); err != nil {
+	initRes, err := proc.initialize(ctx)
+	if err != nil {
 		proc.close()
 		return nil, mapACPInitError(err)
 	}
@@ -191,15 +192,26 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		}
 	}
 
-	var sessionID string
+	mcpServers := serializeMCPServers(opts.MCPServers)
+	var (
+		sessionID  string
+		sessionRaw json.RawMessage
+	)
 	resumed := strings.TrimSpace(opts.SessionID) != ""
 	if resumed {
 		sessionID = strings.TrimSpace(opts.SessionID)
-		_, err = proc.call(ctx, "session/load", map[string]any{
+		method := "session/load"
+		if !initRes.AgentCapabilities.LoadSession && initRes.AgentCapabilities.SessionCapabilities.Resume != nil {
+			method = "session/resume"
+		} else {
+			proc.setLoading(true)
+		}
+		sessionRaw, err = proc.call(ctx, method, map[string]any{
 			"sessionId":  sessionID,
 			"cwd":        cwd,
-			"mcpServers": []any{},
+			"mcpServers": mcpServers,
 		})
+		proc.setLoading(false)
 		if err != nil {
 			proc.close()
 			return nil, mapACPInitError(err)
@@ -207,12 +219,13 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 	} else {
 		rawRes, callErr := proc.call(ctx, "session/new", map[string]any{
 			"cwd":        cwd,
-			"mcpServers": []any{},
+			"mcpServers": mcpServers,
 		})
 		if callErr != nil {
 			proc.close()
 			return nil, mapACPInitError(callErr)
 		}
+		sessionRaw = rawRes
 		var newRes struct {
 			SessionID string `json:"sessionId"`
 		}
@@ -221,6 +234,11 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 			return nil, acp.NewError(acp.CodeInternal, "ACP server returned empty sessionId from session/new", err)
 		}
 		sessionID = newRes.SessionID
+	}
+
+	models, cfgOptID, cfgValues := parseSessionModels(sessionRaw)
+	if strings.TrimSpace(opts.Model) != "" && strings.TrimSpace(a.cfg.ModelFlag) == "" {
+		_ = proc.applyModel(ctx, sessionID, strings.TrimSpace(opts.Model), cfgOptID, cfgValues)
 	}
 
 	sess := &acp.Session{
@@ -235,12 +253,34 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 
 	a.mu.Lock()
 	a.sessions[sessionID] = &acpStdioSession{
-		session: sess,
-		proc:    proc,
+		session:   sess,
+		proc:      proc,
+		models:    models,
+		cfgOptID:  cfgOptID,
+		cfgValues: cfgValues,
 	}
 	a.mu.Unlock()
 
 	return sess, nil
+}
+
+// ListModels implements acp.ModelLister by probing an ephemeral ACP session.
+func (a *ACPStdioAdapter) ListModels(ctx context.Context) ([]acp.ModelInfo, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	sess, err := a.InitSession(probeCtx, acp.SessionOptions{})
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	var out []acp.ModelInfo
+	if st, ok := a.sessions[sess.ID]; ok {
+		out = append([]acp.ModelInfo(nil), st.models...)
+	}
+	a.mu.Unlock()
+	_ = a.CloseSession(context.Background(), sess.ID)
+	return out, nil
 }
 
 func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, req acp.Request) (<-chan acp.Event, error) {
@@ -259,9 +299,17 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
 	}
 	proc := st.proc
+	cfgOptID := st.cfgOptID
+	cfgValues := st.cfgValues
 	runCtx, cancel := context.WithCancel(ctx)
 	st.cancel = cancel
 	a.mu.Unlock()
+
+	promptBlocks, err := buildACPPromptBlocks(req)
+	if err != nil {
+		cancel()
+		return nil, acp.NewError(acp.CodeInvalidRequest, err.Error(), acp.ErrInvalidRequest)
+	}
 
 	ch := make(chan acp.Event, 32)
 
@@ -280,14 +328,13 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 			a.mu.Unlock()
 		}()
 
+		if m := strings.TrimSpace(req.Model); m != "" && strings.TrimSpace(a.cfg.ModelFlag) == "" {
+			_ = proc.applyModel(runCtx, session.ID, m, cfgOptID, cfgValues)
+		}
+
 		params := map[string]any{
 			"sessionId": session.ID,
-			"prompt": []map[string]any{
-				{
-					"type": "text",
-					"text": req.Prompt,
-				},
-			},
+			"prompt":    promptBlocks,
 		}
 
 		// Watch for context cancellation and send ACP session/cancel notification.
@@ -303,7 +350,7 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 			}
 		}()
 
-		_, err := proc.call(runCtx, "session/prompt", params)
+		rawResp, err := proc.call(runCtx, "session/prompt", params)
 		close(done)
 
 		if runCtx.Err() != nil {
@@ -326,10 +373,15 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 			return
 		}
 
+		usage := parsePromptUsage(rawResp)
+		if usage == nil {
+			usage = proc.lastUsage()
+		}
 		ch <- acp.Event{
 			Type:      acp.EventSessionCompleted,
 			SessionID: session.ID,
 			Timestamp: time.Now().UTC(),
+			Usage:     usage,
 		}
 	}()
 
@@ -383,10 +435,13 @@ func (a *ACPStdioAdapter) CloseSession(ctx context.Context, sessionID string) er
 }
 
 type acpStdioSession struct {
-	session *acp.Session
-	proc    *acpProcess
-	cancel  context.CancelFunc
-	closed  bool
+	session   *acp.Session
+	proc      *acpProcess
+	cancel    context.CancelFunc
+	closed    bool
+	models    []acp.ModelInfo
+	cfgOptID  string
+	cfgValues map[string]bool
 }
 
 // --- JSON-RPC 2.0 Stdio Process Transport ---
@@ -410,8 +465,14 @@ func (e *rpcError) Error() string {
 }
 
 type acpInitializeResult struct {
-	ProtocolVersion int `json:"protocolVersion"`
-	AgentInfo       struct {
+	ProtocolVersion   int `json:"protocolVersion"`
+	AgentCapabilities struct {
+		LoadSession         bool `json:"loadSession"`
+		SessionCapabilities struct {
+			Resume *struct{} `json:"resume"`
+		} `json:"sessionCapabilities"`
+	} `json:"agentCapabilities"`
+	AgentInfo struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	} `json:"agentInfo"`
@@ -437,13 +498,16 @@ type acpProcess struct {
 	sessionID string
 	req       acp.Request
 	events    chan<- acp.Event
+	loading   bool
+	usage     *acp.Usage
 
 	closedOnce sync.Once
 	readDone   chan struct{}
 }
 
 func startACPProcess(ctx context.Context, binPath string, args []string, workDir string, env map[string]string) (*acpProcess, error) {
-	cmd := exec.Command(binPath, args...)
+	prog, cmdArgs := resolvePlatformCommand(binPath, args)
+	cmd := exec.Command(prog, cmdArgs...)
 	configureProcessGroup(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -566,7 +630,40 @@ func (p *acpProcess) setTurnHandler(sessionID string, req acp.Request, ch chan<-
 	p.sessionID = sessionID
 	p.req = req
 	p.events = ch
+	p.usage = nil
 	p.turnMu.Unlock()
+}
+
+func (p *acpProcess) setLoading(loading bool) {
+	p.turnMu.Lock()
+	p.loading = loading
+	p.turnMu.Unlock()
+}
+
+func (p *acpProcess) lastUsage() *acp.Usage {
+	p.turnMu.RLock()
+	defer p.turnMu.RUnlock()
+	if p.usage == nil {
+		return nil
+	}
+	u := *p.usage
+	return &u
+}
+
+func (p *acpProcess) applyModel(ctx context.Context, sessionID, model, cfgOptID string, cfgValues map[string]bool) error {
+	if cfgOptID != "" && cfgValues[model] {
+		_, err := p.call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  cfgOptID,
+			"value":     model,
+		})
+		return err
+	}
+	_, err := p.call(ctx, "session/set_model", map[string]any{
+		"sessionId": sessionID,
+		"modelId":   model,
+	})
+	return err
 }
 
 func (p *acpProcess) clearTurnHandler() {
@@ -653,6 +750,13 @@ func (p *acpProcess) readLoop(stdout io.Reader) {
 }
 
 func (p *acpProcess) handleSessionUpdate(paramsRaw json.RawMessage, rawLine []byte) {
+	p.turnMu.RLock()
+	loading := p.loading
+	p.turnMu.RUnlock()
+	if loading {
+		return
+	}
+
 	var params struct {
 		SessionID string          `json:"sessionId"`
 		Update    json.RawMessage `json:"update"`
@@ -671,6 +775,12 @@ func (p *acpProcess) handleSessionUpdate(paramsRaw json.RawMessage, rawLine []by
 
 	kind, _ := upd["sessionUpdate"].(string)
 	switch kind {
+	case "usage_update":
+		if u := parseUsageObject(upd); u != nil {
+			p.turnMu.Lock()
+			p.usage = u
+			p.turnMu.Unlock()
+		}
 	case "agent_message_chunk", "message_chunk":
 		if content, ok := upd["content"].(map[string]any); ok {
 			if text, _ := content["text"].(string); text != "" {
