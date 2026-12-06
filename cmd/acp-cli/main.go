@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/adapters"
+	"github.com/Omniflow-id/Omniflow-ACP/pkg/server"
 )
 
 func main() {
@@ -51,6 +53,8 @@ func runCLI(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		return cmdModels(ctx, subArgs, reg, stdout, stderr)
 	case "compare":
 		return cmdCompare(ctx, subArgs, reg, stdout, stderr)
+	case "serve":
+		return cmdServe(ctx, subArgs, reg, stdout, stderr)
 	case "run":
 		return cmdRun(ctx, subArgs, reg, stdout, stderr, logger, false)
 	case "inspect":
@@ -73,6 +77,7 @@ Usage:
   acp-cli adapters [--json]
   acp-cli models --adapter <name> [--json]
   acp-cli compare --adapters a,b,c [flags] "<prompt>"
+  acp-cli serve [--addr 127.0.0.1:8787] [--allow-origin "*"]
   acp-cli run --adapter <name> [flags] "<prompt>"
   acp-cli inspect --adapter <name> [flags] "<prompt>"
 
@@ -541,4 +546,36 @@ func writeCLIError(err error, asJSON bool, stdout, stderr io.Writer) {
 		return
 	}
 	fmt.Fprintf(stderr, "error [%s]: %s\n", acpErr.Code, acpErr.Message)
+}
+
+func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
+	allowOrigin := fs.String("allow-origin", "*", "CORS Access-Control-Allow-Origin header")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	gateway := server.New(reg, server.WithAllowOrigin(*allowOrigin))
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           gateway,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		gateway.CloseAll(shutdownCtx)
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	fmt.Fprintf(stdout, "Omniflow-ACP HTTP+SSE server listening on http://%s\n", *addr)
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(stderr, "serve error: %v\n", err)
+		return 1
+	}
+	return 0
 }

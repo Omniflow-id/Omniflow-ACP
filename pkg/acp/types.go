@@ -47,6 +47,7 @@ type Transport string
 const (
 	TransportCLI      Transport = "cli"
 	TransportACPStdio Transport = "acp-stdio"
+	TransportHTTP     Transport = "http"
 	TransportMock     Transport = "mock"
 )
 

@@ -6,9 +6,12 @@
 
 Zero-dependency Go library (`pkg/acp`, `pkg/adapters`) and single-binary CLI (`acp-cli`) that unifies communication with AI coding agents behind one Agent Communication Protocol (ACP) contract.
 
-Supports **dual transports** behind the same `pkg/acp.Adapter` interface:
+Supports **three transports** behind the same `pkg/acp.Adapter` interface:
 - **Open-Standard ACP (`acp-stdio`):** Bidirectional JSON-RPC 2.0 over stdio ([agentclientprotocol.com](https://agentclientprotocol.com)) — supporting `initialize`, `authenticate`, `session/new`, `session/load`, `session/resume`, `session/set_model`, `session/set_config_option`, `session/prompt` (text + images), `mcpServers`, `session/update`, `usage_update`, `session/request_permission`, and `session/cancel`.
 - **CLI Wrapper (`cli`):** Non-interactive NDJSON/text streaming wrappers with Unix process-group cancellation and Windows `.cmd`/Cursor shim resolution.
+- **BYOK HTTP (`http`):** OpenAI-compatible (`/chat/completions`) and Anthropic-compatible (`/v1/messages`) SSE streaming adapters for API-key providers (OpenAI, Anthropic, Orvix, OpenRouter, Ollama, LiteLLM).
+
+Plus **`acp-cli serve`** — a localhost HTTP + SSE gateway so Web, Tauri, Electron, Python, Rust, or mobile chat apps can orchestrate all 23 adapters as a sidecar without writing Go.
 
 ## Installation
 
@@ -23,8 +26,11 @@ go get github.com/Omniflow-id/Omniflow-ACP
 ## Quick Start (`acp-cli`)
 
 ```bash
-# List all 21 built-in adapters, transports, and capability matrix
+# List all 23 built-in adapters, transports, and capability matrix
 acp-cli adapters
+
+# Start local HTTP + SSE sidecar gateway (for Web / Tauri / Electron / TS / Python / Rust apps)
+acp-cli serve --addr 127.0.0.1:8787
 
 # Check local readiness (runs live ACP v1 initialize handshake for ACP servers)
 acp-cli doctor --available-only
@@ -48,12 +54,13 @@ acp-cli compare --adapters claude,codex,opencode-acp "explain go.mod in 1 line"
 acp-cli run --acp-cmd "codex-acp" "summarize git status"
 ```
 
-## Built-in Adapters (21)
+## Built-in Adapters (23)
 
 | Adapter | Transport | Binary / Command | Resume | Approval | Structured | `--yolo` |
 |---|---|---|---|---|---|---|
 | `agy` | `cli` | `agy -p --output-format stream-json` | Yes | No | Yes | Yes |
 | `agy-acp` | `acp-stdio` | `agy acp --stdio` | Yes | Yes | No | Yes |
+| `anthropic-compat` | `http` | `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` | Yes | No | No | No |
 | `claude` | `cli` | `claude -p --output-format stream-json` | Yes | No | Yes | Yes |
 | `cline` | `acp-stdio` | `cline --acp` | Yes | Yes | No | Yes |
 | `codex` | `cli` | `codex exec --json` | Yes | No | Yes | Yes |
@@ -69,10 +76,26 @@ acp-cli run --acp-cmd "codex-acp" "summarize git status"
 | `kimi` | `acp-stdio` | `kimi acp` | Yes | Yes | No | Yes |
 | `mock` | `mock` | built-in in-memory | Yes | Yes | Yes | Yes |
 | `omp` | `cli` | `omp -p --mode=json` | Yes | No | No | Yes |
+| `openai-compat` | `http` | `OPENAI_BASE_URL` + `OPENAI_API_KEY` | Yes | No | Yes | No |
 | `opencode` | `cli` | `opencode run --format json` | Yes | No | No | Yes |
 | `opencode-acp` | `acp-stdio` | `opencode acp` | Yes | Yes | No | Yes |
 | `pi` | `cli` | `pi -p --mode json` | Yes | No | No | No |
 | `qwen` | `acp-stdio` | `qwen --acp` | Yes | Yes | No | Yes |
+
+## Local HTTP + SSE Sidecar (`acp-cli serve`)
+
+```bash
+acp-cli serve --addr 127.0.0.1:8787
+```
+
+Endpoints:
+- `GET /health`
+- `GET /v1/adapters`
+- `GET /v1/doctor?available_only=true`
+- `POST /v1/sessions` — `{"adapter":"opencode-acp","work_dir":"."}`
+- `POST /v1/sessions/{id}/prompt` — streams `text/event-stream` (`?stream=false` for JSON)
+- `POST /v1/sessions/{id}/cancel`
+- `DELETE /v1/sessions/{id}`
 
 ## Go Library Usage
 
