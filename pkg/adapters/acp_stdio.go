@@ -483,10 +483,27 @@ type rpcResponse struct {
 	err    error
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
 type acpProcess struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
-	stderrBuf bytes.Buffer
+	stderrBuf syncBuffer
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
