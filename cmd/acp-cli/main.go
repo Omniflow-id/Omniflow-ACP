@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -46,6 +47,10 @@ func runCLI(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		return cmdDoctor(ctx, subArgs, reg, stdout, stderr, logger)
 	case "adapters":
 		return cmdAdapters(subArgs, reg, stdout, stderr)
+	case "models":
+		return cmdModels(ctx, subArgs, reg, stdout, stderr)
+	case "compare":
+		return cmdCompare(ctx, subArgs, reg, stdout, stderr)
 	case "run":
 		return cmdRun(ctx, subArgs, reg, stdout, stderr, logger, false)
 	case "inspect":
@@ -64,8 +69,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `acp-cli — Omniflow Agent Communication Protocol CLI
 
 Usage:
-  acp-cli doctor [--json]
+  acp-cli doctor [--available-only] [--json]
   acp-cli adapters [--json]
+  acp-cli models --adapter <name> [--json]
+  acp-cli compare --adapters a,b,c [flags] "<prompt>"
   acp-cli run --adapter <name> [flags] "<prompt>"
   acp-cli inspect --adapter <name> [flags] "<prompt>"
 
@@ -127,12 +134,22 @@ func cmdDoctor(ctx context.Context, args []string, reg *acp.Registry, stdout, st
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "output JSON")
+	availOnly := fs.Bool("available-only", false, "show only adapters available on this machine")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
 	logger.Debug("running doctor across registered adapters")
 	statuses := reg.DoctorAll(ctx)
+	if *availOnly {
+		filtered := make([]acp.HealthStatus, 0, len(statuses))
+		for _, st := range statuses {
+			if st.Available {
+				filtered = append(filtered, st)
+			}
+		}
+		statuses = filtered
+	}
 
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
@@ -158,6 +175,186 @@ func cmdDoctor(ctx context.Context, args []string, reg *acp.Registry, stdout, st
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", st.Adapter, state, st.Version, detail)
 	}
 	_ = tw.Flush()
+	return 0
+}
+
+func cmdModels(ctx context.Context, args []string, reg *acp.Registry, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("models", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	adapterName := fs.String("adapter", "", "adapter name")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*adapterName) == "" {
+		fmt.Fprintln(stderr, "error: --adapter is required")
+		return 2
+	}
+
+	ad, err := reg.Get(*adapterName)
+	if err != nil {
+		writeCLIError(err, *asJSON, stdout, stderr)
+		return 1
+	}
+
+	lister, ok := ad.(acp.ModelLister)
+	if !ok {
+		writeCLIError(acp.NewError(acp.CodeUnsupportedCapability, fmt.Sprintf("adapter %q does not support model listing", ad.Name()), acp.ErrUnsupportedCapability), *asJSON, stdout, stderr)
+		return 1
+	}
+
+	models, err := lister.ListModels(ctx)
+	if err != nil {
+		writeCLIError(err, *asJSON, stdout, stderr)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(models)
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "MODEL ID\tNAME\tCURRENT")
+	for _, m := range models {
+		cur := ""
+		if m.Current {
+			cur = "*"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.ID, m.Name, cur)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+type compareItem struct {
+	Adapter    string     `json:"adapter"`
+	OK         bool       `json:"ok"`
+	DurationMs int64      `json:"duration_ms"`
+	Text       string     `json:"text,omitempty"`
+	Usage      *acp.Usage `json:"usage,omitempty"`
+	Error      *acp.Error `json:"error,omitempty"`
+}
+
+func cmdCompare(ctx context.Context, args []string, reg *acp.Registry, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	adaptersCSV := fs.String("adapters", "", "comma-separated list of adapter names")
+	workDir := fs.String("cwd", "", "working directory")
+	timeout := fs.Duration("timeout", 60*time.Second, "per-adapter request timeout")
+	yolo := fs.Bool("yolo", false, "enable PermissionModeAuto")
+	asJSON := fs.Bool("json", false, "output JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rawNames := strings.Split(*adaptersCSV, ",")
+	var names []string
+	for _, n := range rawNames {
+		if t := strings.TrimSpace(n); t != "" {
+			names = append(names, t)
+		}
+	}
+	if len(names) == 0 {
+		fmt.Fprintln(stderr, "error: --adapters is required (e.g. --adapters mock,claude)")
+		return 2
+	}
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if prompt == "" {
+		fmt.Fprintln(stderr, "error: prompt argument is required")
+		return 2
+	}
+
+	permMode := acp.PermissionModeDefault
+	if *yolo {
+		permMode = acp.PermissionModeAuto
+	}
+
+	results := make([]compareItem, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, adapterName string) {
+			defer wg.Done()
+			start := time.Now()
+			item := compareItem{Adapter: adapterName}
+
+			ad, err := reg.Get(adapterName)
+			if err != nil {
+				item.Error = acp.ErrorFromErr(err)
+				item.DurationMs = time.Since(start).Milliseconds()
+				results[idx] = item
+				return
+			}
+
+			runCtx := ctx
+			var cancel context.CancelFunc
+			if *timeout > 0 {
+				runCtx, cancel = context.WithTimeout(ctx, *timeout)
+				defer cancel()
+			}
+
+			sess, err := ad.InitSession(runCtx, acp.SessionOptions{WorkDir: *workDir})
+			if err != nil {
+				item.Error = acp.ErrorFromErr(err)
+				item.DurationMs = time.Since(start).Milliseconds()
+				results[idx] = item
+				return
+			}
+			defer func() { _ = ad.CloseSession(context.Background(), sess.ID) }()
+
+			ch, err := ad.SendPrompt(runCtx, sess, acp.Request{
+				Prompt:         prompt,
+				WorkDir:        *workDir,
+				PermissionMode: permMode,
+			})
+			if err != nil {
+				item.Error = acp.ErrorFromErr(err)
+				item.DurationMs = time.Since(start).Milliseconds()
+				results[idx] = item
+				return
+			}
+
+			var sb strings.Builder
+			for ev := range ch {
+				switch ev.Type {
+				case acp.EventMessageDelta:
+					sb.WriteString(ev.Text)
+				case acp.EventSessionCompleted:
+					item.Usage = ev.Usage
+				case acp.EventError:
+					item.Error = ev.Error
+				}
+			}
+			item.Text = strings.TrimSpace(sb.String())
+			item.OK = item.Error == nil
+			item.DurationMs = time.Since(start).Milliseconds()
+			results[idx] = item
+		}(i, name)
+	}
+	wg.Wait()
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(results)
+		return 0
+	}
+
+	for _, r := range results {
+		status := "OK"
+		if !r.OK {
+			status = "ERROR"
+		}
+		fmt.Fprintf(stdout, "=== %s [%s | %dms] ===\n", r.Adapter, status, r.DurationMs)
+		if r.Error != nil {
+			fmt.Fprintf(stdout, "error [%s]: %s\n\n", r.Error.Code, r.Error.Message)
+		} else {
+			fmt.Fprintf(stdout, "%s\n\n", r.Text)
+		}
+	}
 	return 0
 }
 

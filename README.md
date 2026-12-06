@@ -17,7 +17,13 @@ CGO_ENABLED=0 go build -o acp-cli ./cmd/acp-cli
 ./acp-cli adapters
 
 # Check local binary readiness (including live ACP JSON-RPC initialize handshake)
-./acp-cli doctor
+./acp-cli doctor --available-only
+
+# List dynamic models exposed by an Open-Standard ACP adapter
+./acp-cli models --adapter opencode-acp
+
+# Compare multiple adapters side-by-side on the same prompt
+./acp-cli compare --adapters mock,claude,opencode-acp "explain go.mod in 1 line"
 
 # Smoke-test streaming with the built-in mock adapter
 ./acp-cli run --adapter mock "halo omniflow"

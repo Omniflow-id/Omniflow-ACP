@@ -59,6 +59,14 @@ func (m *MockAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 	}
 }
 
+// ListModels implements acp.ModelLister for the mock adapter.
+func (m *MockAdapter) ListModels(ctx context.Context) ([]acp.ModelInfo, error) {
+	return []acp.ModelInfo{
+		{ID: "mock-fast", Name: "Mock Fast", Current: true},
+		{ID: "mock-reasoning", Name: "Mock Reasoning"},
+	}, nil
+}
+
 func (m *MockAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (*acp.Session, error) {
 	id := strings.TrimSpace(opts.SessionID)
 	resumed := id != ""

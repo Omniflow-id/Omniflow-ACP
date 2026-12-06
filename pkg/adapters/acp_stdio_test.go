@@ -65,7 +65,21 @@ func TestHelperACPServer(t *testing.T) {
 				"id":      json.RawMessage(msg.ID),
 				"result": map[string]any{
 					"sessionId": "acp-sess-1",
+					"models": map[string]any{
+						"currentModelId": "fake-fast",
+						"availableModels": []map[string]any{
+							{"modelId": "fake-fast", "name": "Fake Fast"},
+							{"modelId": "fake-pro", "name": "Fake Pro"},
+						},
+					},
 				},
+			})
+
+		case "session/set_model":
+			writeMsg(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(msg.ID),
+				"result":  map[string]any{},
 			})
 
 		case "session/load":
@@ -173,7 +187,13 @@ func TestHelperACPServer(t *testing.T) {
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      json.RawMessage(msg.ID),
-				"result":  map[string]any{"stopReason": "end_turn"},
+				"result": map[string]any{
+					"stopReason": "end_turn",
+					"usage": map[string]any{
+						"inputTokens":  12,
+						"outputTokens": 34,
+					},
+				},
 			})
 		}
 	}
@@ -323,4 +343,39 @@ func TestACPStdioAuthMethodAndAltBins(t *testing.T) {
 		t.Fatalf("InitSession with AuthMethod failed: %v", err)
 	}
 	_ = a2.CloseSession(context.Background(), sess.ID)
+}
+
+func TestACPStdioModelsAndUsage(t *testing.T) {
+	a := newHelperACPAdapter(t)
+	models, err := a.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "fake-fast" || !models[0].Current {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+
+	sess, err := a.InitSession(context.Background(), acp.SessionOptions{Model: "fake-pro"})
+	if err != nil {
+		t.Fatalf("InitSession: %v", err)
+	}
+	defer func() { _ = a.CloseSession(context.Background(), sess.ID) }()
+
+	ch, err := a.SendPrompt(context.Background(), sess, acp.Request{
+		Prompt:       "world",
+		SystemPrompt: "be brief",
+		Model:        "fake-pro",
+	})
+	if err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	var gotUsage *acp.Usage
+	for ev := range ch {
+		if ev.Type == acp.EventSessionCompleted {
+			gotUsage = ev.Usage
+		}
+	}
+	if gotUsage == nil || gotUsage.InputTokens != 12 || gotUsage.OutputTokens != 34 {
+		t.Fatalf("unexpected usage: %+v", gotUsage)
+	}
 }

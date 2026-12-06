@@ -193,7 +193,8 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 	st.cancel = cancel
 	a.mu.Unlock()
 
-	cmd := exec.Command(binPath, spec.Args...)
+	prog, cmdArgs := resolvePlatformCommand(binPath, spec.Args)
+	cmd := exec.Command(prog, cmdArgs...)
 	configureProcessGroup(cmd)
 
 	workDir := req.WorkDir
