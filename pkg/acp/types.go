@@ -107,6 +107,7 @@ type SessionOptions struct {
 	Env        map[string]string `json:"env,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 	MCPServers []MCPServer       `json:"mcp_servers,omitempty"`
+	Ephemeral  bool              `json:"-"` // Discard adapter state on close.
 }
 
 // Session represents an initialized ACP session bound to an adapter.

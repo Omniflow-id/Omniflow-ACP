@@ -46,9 +46,10 @@ type CLIAdapterConfig struct {
 }
 
 type sessionState struct {
-	session *acp.Session
-	cancel  context.CancelFunc
-	closed  bool
+	session   *acp.Session
+	cancel    context.CancelFunc
+	closed    bool
+	ephemeral bool
 }
 
 // CLIAdapter implements acp.Adapter by wrapping an external CLI tool with
@@ -143,7 +144,7 @@ func (a *CLIAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (
 	}
 
 	a.mu.Lock()
-	a.sessions[id] = &sessionState{session: sess}
+	a.sessions[id] = &sessionState{session: sess, ephemeral: opts.Ephemeral}
 	a.mu.Unlock()
 
 	return sess, nil
@@ -361,6 +362,9 @@ func (a *CLIAdapter) CloseSession(ctx context.Context, sessionID string) error {
 		st.closed = true
 		cancel = st.cancel
 		st.cancel = nil
+		if st.ephemeral {
+			delete(a.sessions, sessionID)
+		}
 	}
 	a.mu.Unlock()
 

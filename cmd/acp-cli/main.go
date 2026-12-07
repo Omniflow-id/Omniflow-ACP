@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -565,10 +566,13 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           gateway,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -577,7 +581,9 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 	}()
 
 	fmt.Fprintf(stdout, "Omniflow-ACP HTTP+SSE server listening on http://%s\n", *addr)
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := httpSrv.ListenAndServe(); err == http.ErrServerClosed {
+		<-shutdownDone
+	} else if err != nil {
 		fmt.Fprintf(stderr, "serve error: %v\n", err)
 		return 1
 	}

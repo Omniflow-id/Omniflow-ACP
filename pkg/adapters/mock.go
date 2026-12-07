@@ -21,9 +21,10 @@ type MockAdapter struct {
 }
 
 type mockSession struct {
-	session *acp.Session
-	cancel  context.CancelFunc
-	closed  bool
+	session   *acp.Session
+	cancel    context.CancelFunc
+	closed    bool
+	ephemeral bool
 }
 
 // NewMockAdapter creates a mock adapter with an optional per-chunk delay.
@@ -83,7 +84,7 @@ func (m *MockAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) 
 		Metadata:  cloneMap(opts.Metadata),
 	}
 	m.mu.Lock()
-	m.sessions[id] = &mockSession{session: sess}
+	m.sessions[id] = &mockSession{session: sess, ephemeral: opts.Ephemeral}
 	m.mu.Unlock()
 	return sess, nil
 }
@@ -243,6 +244,9 @@ func (m *MockAdapter) CloseSession(ctx context.Context, sessionID string) error 
 		st.closed = true
 		cancel = st.cancel
 		st.cancel = nil
+		if st.ephemeral {
+			delete(m.sessions, sessionID)
+		}
 	}
 	m.mu.Unlock()
 	if cancel != nil {
