@@ -326,6 +326,14 @@ func (a *HTTPCompatAdapter) streamOpenAI(ctx context.Context, baseURL, apiKey, m
 		"messages": msgs,
 		"stream":   true,
 	}
+	if req.MaxCompletionTokens > 0 {
+		body["max_completion_tokens"] = req.MaxCompletionTokens
+	} else if req.MaxTokens > 0 {
+		body["max_tokens"] = req.MaxTokens
+	}
+	if len(req.StopSequences) > 0 {
+		body["stop"] = req.StopSequences
+	}
 	if schema := strings.TrimSpace(req.JSONSchema); schema != "" {
 		body["response_format"] = map[string]any{"type": "json_object"}
 	}
@@ -415,6 +423,14 @@ func (a *HTTPCompatAdapter) streamAnthropic(ctx context.Context, baseURL, apiKey
 		"max_tokens": 4096,
 		"messages":   msgs,
 		"stream":     true,
+	}
+	if req.MaxCompletionTokens > 0 {
+		body["max_tokens"] = req.MaxCompletionTokens
+	} else if req.MaxTokens > 0 {
+		body["max_tokens"] = req.MaxTokens
+	}
+	if len(req.StopSequences) > 0 {
+		body["stop_sequences"] = req.StopSequences
 	}
 	if sys := strings.TrimSpace(req.SystemPrompt); sys != "" {
 		body["system"] = sys

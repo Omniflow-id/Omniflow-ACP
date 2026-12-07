@@ -37,11 +37,13 @@ type openAIMessage struct {
 }
 
 type openAIChatRequest struct {
-	Model         string          `json:"model"`
-	Messages      []openAIMessage `json:"messages"`
-	Stream        bool            `json:"stream"`
-	N             *int            `json:"n"`
-	StreamOptions *struct {
+	Model               string          `json:"model"`
+	Messages            []openAIMessage `json:"messages"`
+	Stream              bool            `json:"stream"`
+	MaxTokens           json.RawMessage `json:"max_tokens"`
+	MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
+	Stop                json.RawMessage `json:"stop"`
+	StreamOptions       *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 }
@@ -50,13 +52,6 @@ func (r openAIChatRequest) prompt() (string, error) {
 	if strings.TrimSpace(r.Model) == "" {
 		return "", errors.New("model is required")
 	}
-	if r.N != nil && *r.N != 1 {
-		return "", errors.New("n must be 1")
-	}
-	if r.StreamOptions != nil && !r.Stream {
-		return "", errors.New("stream_options requires stream=true")
-	}
-
 	hasUser := false
 	for i, message := range r.Messages {
 		switch message.Role {
@@ -123,7 +118,6 @@ type openAICompletion struct {
 
 func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
-	decoder.DisallowUnknownFields()
 	var body openAIChatRequest
 	if err := decoder.Decode(&body); err != nil {
 		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -141,7 +135,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	adapter, err := s.registry.Get(body.Model)
 	if err != nil {
-		writeOpenAIRequestError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("model %q is not registered", body.Model))
+		writeOpenAIRequestError(w, http.StatusBadRequest, "model_not_found", fmt.Sprintf("model %q is not registered", body.Model))
 		return
 	}
 	workDir, err := os.Getwd()
@@ -176,13 +170,19 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		<-drained
 	}()
 
-	events, err = adapter.SendPrompt(ctx, session, acp.Request{
+	promptRequest := acp.Request{
 		Prompt:  prompt,
 		WorkDir: workDir,
 		ApprovalHandler: func(context.Context, acp.ToolCallPayload) acp.ApprovalDecision {
 			return acp.ApprovalDeny
 		},
-	})
+	}
+	if adapter.Capabilities().Transport == acp.TransportHTTP {
+		_ = json.Unmarshal(body.MaxTokens, &promptRequest.MaxTokens)
+		_ = json.Unmarshal(body.MaxCompletionTokens, &promptRequest.MaxCompletionTokens)
+		promptRequest.StopSequences = openAIStopSequences(body.Stop)
+	}
+	events, err = adapter.SendPrompt(ctx, session, promptRequest)
 	if err != nil {
 		writeOpenAIBackendError(w, err)
 		return
@@ -212,6 +212,18 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	completion.Choices = []openAIChoice{{Message: &openAIMessage{Role: "assistant", Content: text.String()}, FinishReason: &stop}}
 	completion.Usage = usage
 	writeJSON(w, http.StatusOK, completion)
+}
+
+func openAIStopSequences(raw json.RawMessage) []string {
+	var sequences []string
+	if err := json.Unmarshal(raw, &sequences); err == nil {
+		return sequences
+	}
+	var sequence string
+	if err := json.Unmarshal(raw, &sequence); err == nil && sequence != "" {
+		return []string{sequence}
+	}
+	return nil
 }
 
 func drainOpenAIEvents(ctx context.Context, events <-chan acp.Event) {
