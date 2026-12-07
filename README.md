@@ -120,7 +120,10 @@ for chunk in client.chat.completions.create(
         print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-`GET /v1/models` lists registered adapters. Use `acp-cli doctor --available-only`
+`GET /v1/models` lists registered adapters. Add `?details=true` to include an
+`omniflow` object on each model with its `transport`, configured `mode`,
+`supported_modes`, and whether the adapter supports `streaming`.
+Use `acp-cli doctor --available-only`
 to check which are ready. `POST /v1/chat/completions` supports text strings
 with `system`, `developer`, `user`, and `assistant` roles and returns one
 choice as JSON or SSE. Send the full chat history with each request. The

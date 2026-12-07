@@ -15,17 +15,39 @@ import (
 )
 
 type openAIModel struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	OwnedBy string `json:"owned_by"`
+	ID       string              `json:"id"`
+	Object   string              `json:"object"`
+	Created  int64               `json:"created"`
+	OwnedBy  string              `json:"owned_by"`
+	Omniflow *openAIModelDetails `json:"omniflow,omitempty"`
+}
+
+type openAIModelDetails struct {
+	Transport      acp.Transport `json:"transport"`
+	Mode           string        `json:"mode"`
+	SupportedModes []string      `json:"supported_modes"`
+	Streaming      bool          `json:"streaming"`
 }
 
 func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
+	includeDetails := r.URL.Query().Get("details") == "true"
 	adapters := s.registry.List()
 	models := make([]openAIModel, 0, len(adapters))
 	for _, adapter := range adapters {
-		models = append(models, openAIModel{ID: adapter.Name, Object: "model", OwnedBy: "omniflow-acp"})
+		model := openAIModel{ID: adapter.Name, Object: "model", OwnedBy: "omniflow-acp"}
+		if includeDetails {
+			modes := []string{openAIModeAgent, openAIModeTemporary}
+			if adapter.Capabilities.SupportsChatOnly {
+				modes = append(modes, openAIModeChat)
+			}
+			model.Omniflow = &openAIModelDetails{
+				Transport:      adapter.Capabilities.Transport,
+				Mode:           s.openAIModes.forAdapter(adapter.Name),
+				SupportedModes: modes,
+				Streaming:      adapter.Capabilities.SupportsStreaming,
+			}
+		}
+		models = append(models, model)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": models})
 }
