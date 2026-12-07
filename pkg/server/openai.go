@@ -138,6 +138,10 @@ type openAICompletion struct {
 }
 
 func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
+	access, _ := r.Context().Value(accessLogKey{}).(*chatAccessLog)
+	if access != nil {
+		access.outcome = "error"
+	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	var body openAIChatRequest
 	if err := decoder.Decode(&body); err != nil {
@@ -161,6 +165,9 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode := s.openAIModes.forAdapter(model)
+	if access != nil {
+		access.model, access.mode = model, mode
+	}
 	if mode == openAIModeChat && !adapter.Capabilities().SupportsChatOnly {
 		writeOpenAIRequestError(w, http.StatusBadRequest, "unsupported_chat_mode", fmt.Sprintf("model %q does not support chat mode", model))
 		return
@@ -226,7 +233,13 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		Model:   model,
 	}
 	if body.Stream {
-		streamOpenAIChat(ctx, w, events, completion, body.StreamOptions != nil && body.StreamOptions.IncludeUsage)
+		usage, err := streamOpenAIChat(ctx, w, events, completion, body.StreamOptions != nil && body.StreamOptions.IncludeUsage)
+		if access != nil {
+			access.usage = usage
+			if err == nil {
+				access.outcome = "completed"
+			}
+		}
 		return
 	}
 	var text strings.Builder
@@ -243,7 +256,13 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	stop := "stop"
 	completion.Choices = []openAIChoice{{Message: &openAIMessage{Role: "assistant", Content: text.String()}, FinishReason: &stop}}
 	completion.Usage = usage
-	writeJSON(w, http.StatusOK, completion)
+	err = writeJSON(w, http.StatusOK, completion)
+	if access != nil {
+		access.usage = usage
+		if err == nil {
+			access.outcome = "completed"
+		}
+	}
 }
 
 func openAIStopSequences(raw json.RawMessage) []string {
@@ -304,7 +323,7 @@ func readOpenAIEvents(ctx context.Context, events <-chan acp.Event, onDelta func
 	}
 }
 
-func streamOpenAIChat(ctx context.Context, w http.ResponseWriter, events <-chan acp.Event, completion openAICompletion, includeUsage bool) {
+func streamOpenAIChat(ctx context.Context, w http.ResponseWriter, events <-chan acp.Event, completion openAICompletion, includeUsage bool) (*openAIUsage, error) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	completion.Object = "chat.completion.chunk"
@@ -319,7 +338,7 @@ func streamOpenAIChat(ctx context.Context, w http.ResponseWriter, events <-chan 
 		return writeOpenAIEvent(w, payload)
 	}
 	if err := writeChunk([]openAIChoice{{Delta: &openAIDelta{Role: "assistant"}}}, nil); err != nil {
-		return
+		return nil, err
 	}
 
 	var writeErr error
@@ -331,20 +350,22 @@ func streamOpenAIChat(ctx context.Context, w http.ResponseWriter, events <-chan 
 		if ctx.Err() == nil && writeErr == nil {
 			_ = writeOpenAIEvent(w, openAIBackendError(err))
 		}
-		return
+		return usage, err
 	}
 
 	stop := "stop"
 	if err := writeChunk([]openAIChoice{{Delta: &openAIDelta{}, FinishReason: &stop}}, nil); err != nil {
-		return
+		return usage, err
 	}
 	if includeUsage && usage != nil {
 		if err := writeChunk([]openAIChoice{}, usage); err != nil {
-			return
+			return usage, err
 		}
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	_ = http.NewResponseController(w).Flush()
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+		return usage, err
+	}
+	return usage, flushOpenAIStream(w)
 }
 
 func writeOpenAIEvent(w http.ResponseWriter, payload any) error {
@@ -355,7 +376,11 @@ func writeOpenAIEvent(w http.ResponseWriter, payload any) error {
 	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 		return err
 	}
-	err = http.NewResponseController(w).Flush()
+	return flushOpenAIStream(w)
+}
+
+func flushOpenAIStream(w http.ResponseWriter) error {
+	err := http.NewResponseController(w).Flush()
 	if errors.Is(err, http.ErrNotSupported) {
 		return nil
 	}

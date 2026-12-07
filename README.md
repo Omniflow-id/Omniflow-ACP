@@ -156,6 +156,19 @@ Repeat `--openai-adapter-mode adapter=mode` to configure more adapters. These
 modes apply to `/v1/chat/completions`. See `supports_chat_only` in
 `GET /v1/adapters` to discover adapters supporting `chat`.
 
+### Access logs
+
+```bash
+acp-cli serve --openai-adapter-mode commandcode-acp=chat --access-log 2>>acp-serve.log
+```
+
+`--access-log` writes one JSON line to stderr per HTTP request. Entries include
+the method, matched route, HTTP status, and duration in milliseconds. Chat
+Completions also log the selected adapter, mode, outcome, and token usage when
+reported by the backend. An SSE request can log HTTP 200 with an `error` or
+`canceled` outcome after the stream has started. Logs omit conversation content,
+raw URLs, headers, and credentials.
+
 ### Interactive Tool Approval
 
 When an ACP agent requests permission to run a tool, the gateway emits a

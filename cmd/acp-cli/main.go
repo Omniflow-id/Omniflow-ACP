@@ -558,6 +558,7 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
 	allowOrigin := fs.String("allow-origin", "*", "CORS Access-Control-Allow-Origin header")
+	accessLog := fs.Bool("access-log", false, "write one JSON access log entry per request to stderr")
 	openAIMode := fs.String("openai-mode", "agent", "default Chat Completions mode: agent, temporary, or chat")
 	var openAIOverrides []string
 	fs.Func("openai-adapter-mode", "override Chat Completions mode for adapter=mode (repeatable)", func(value string) error {
@@ -573,7 +574,11 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	gateway := server.New(reg, server.WithAllowOrigin(*allowOrigin), modes)
+	options := []server.Option{server.WithAllowOrigin(*allowOrigin), modes}
+	if *accessLog {
+		options = append(options, server.WithAccessLogger(slog.New(slog.NewJSONHandler(stderr, nil))))
+	}
+	gateway := server.New(reg, options...)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           gateway,

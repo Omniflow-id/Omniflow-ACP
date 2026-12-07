@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,7 +177,7 @@ func newApprovalServer(t *testing.T) (*httptest.Server, *server.Server, string) 
 	t.Helper()
 	reg := acp.NewRegistry()
 	reg.MustRegister(newApprovalAdapter())
-	srv := server.New(reg)
+	srv := server.New(reg, server.WithAccessLogger(slog.New(slog.NewJSONHandler(io.Discard, nil))))
 	ts := httptest.NewServer(srv)
 
 	createResp, err := http.Post(ts.URL+"/v1/sessions", "application/json", strings.NewReader(`{"adapter":"approval-test"}`))
