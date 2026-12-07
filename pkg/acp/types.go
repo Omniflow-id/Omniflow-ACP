@@ -133,6 +133,10 @@ type Request struct {
 	Env             map[string]string `json:"env,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	ApprovalHandler ApprovalHandler   `json:"-"`
+
+	MaxTokens           int      `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int      `json:"max_completion_tokens,omitempty"`
+	StopSequences       []string `json:"stop_sequences,omitempty"`
 }
 
 // ToolCallPayload describes a tool invocation or approval prompt emitted by an agent.

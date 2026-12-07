@@ -128,6 +128,11 @@ gateway uses the adapter's default permissions and denies interactive
 permission requests. `local` satisfies the SDK's API key requirement. The
 gateway relies on localhost access and does not validate this value.
 
+The gateway accepts extra Chat Completions options and ignores unsupported
+ones, including sampling parameters and client-supplied tool definitions. The
+HTTP provider adapters forward output token limits and stop sequences.
+CLI and ACP stdio adapters use the agent's defaults for these settings.
+
 ### Interactive Tool Approval
 
 When an ACP agent requests permission to run a tool, the gateway emits a

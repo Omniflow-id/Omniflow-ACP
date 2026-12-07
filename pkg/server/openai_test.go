@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
+	"github.com/Omniflow-id/Omniflow-ACP/pkg/adapters"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/server"
 )
 
@@ -117,10 +118,10 @@ func TestOpenAIChatRoutesAndClosesEachRequest(t *testing.T) {
 		want int
 		code string
 	}{
-		{`{"model":"missing","messages":[{"role":"user","content":"hi"}]}`, 404, "model_not_found"},
+		{`{"model":"missing","messages":[{"role":"user","content":"hi"}]}`, 400, "model_not_found"},
+		{`{"model":"coding-agent"}`, 400, "invalid_request"},
 		{`{"model":"coding-agent","messages":[]}`, 400, "invalid_request"},
-		{`{"model":"coding-agent","messages":[{"role":"user","content":"hi"}],"tools":[]}`, 400, "invalid_request"},
-		{`{"model":"coding-agent","messages":[{"role":"user","content":"hi"}],"work_dir":"/tmp"}`, 400, "invalid_request"},
+		{`{"model":`, 400, "invalid_request"},
 		{`{"model":"coding-agent","messages":[{"role":"tool","content":"hi"}]}`, 400, "invalid_request"},
 		{`{"model":"coding-agent","messages":[{"role":"user","content":"hi"}]} {}`, 400, "invalid_request"},
 	} {
@@ -138,7 +139,16 @@ func TestOpenAIChatRoutesAndClosesEachRequest(t *testing.T) {
 	}
 
 	messages := `[{"role":"system","content":"system text"},{"role":"developer","content":"developer text"},{"role":"user","content":"first"},{"role":"assistant","content":"previous reply"},{"role":"user","content":"last\nline"}]`
-	w := postChat(handler, `{"model":"coding-agent","messages":`+messages+`}`)
+	w := postChat(handler, `{
+		"model":"coding-agent","messages":`+messages+`,
+		"temperature":0.7,"top_p":0.9,"max_tokens":128,"max_completion_tokens":256,
+		"stream":false,"stream_options":{"include_usage":true},"stop":["END"],"n":2,
+		"presence_penalty":0.5,"frequency_penalty":0.3,"seed":42,"user":"example",
+		"response_format":{"type":"json_object"},
+		"tools":[{"type":"function","function":{"name":"lookup"}}],"tool_choice":"auto",
+		"parallel_tool_calls":true,"logit_bias":{"10":1},"logprobs":true,"top_logprobs":2,
+		"metadata":{"scenario":"sdk"},"store":false,"reasoning_effort":"low","work_dir":"/tmp"
+	}`)
 	var response struct {
 		ID, Model, Object string
 		Choices           []struct {
@@ -166,13 +176,67 @@ func TestOpenAIChatRoutesAndClosesEachRequest(t *testing.T) {
 	}
 	for i, opts := range inits {
 		if opts.WorkDir != workDir || opts.Model != "" || opts.SessionID != "" || !opts.Ephemeral ||
-			requests[i].WorkDir != workDir || requests[i].PermissionMode != acp.PermissionModeDefault {
+			requests[i].WorkDir != workDir || requests[i].PermissionMode != acp.PermissionModeDefault ||
+			requests[i].MaxTokens != 0 || requests[i].MaxCompletionTokens != 0 || len(requests[i].StopSequences) != 0 {
 			t.Fatalf("unexpected settings for request %d: %+v, %+v", i, opts, requests[i])
 		}
 	}
 	_, transcript, _ := strings.Cut(requests[0].Prompt, "\n")
 	if strings.TrimSpace(transcript) != messages || requests[1].Prompt != "independent prompt" {
 		t.Fatalf("unexpected prompt mapping: %q, %q", requests[0].Prompt, requests[1].Prompt)
+	}
+}
+
+func TestOpenAIChatForwardsLimitsToHTTPAdapters(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, path, options string
+		want                       map[string]json.RawMessage
+	}{
+		{"legacy OpenAI limit", "openai-compat", "/chat/completions", `"max_tokens":128,"stop":"END"`,
+			map[string]json.RawMessage{"max_tokens": json.RawMessage("128"), "stop": json.RawMessage(`["END"]`)}},
+		{"OpenAI completion limit takes precedence", "openai-compat", "/chat/completions", `"max_tokens":128,"max_completion_tokens":256,"stop":["END","DONE"]`,
+			map[string]json.RawMessage{"max_completion_tokens": json.RawMessage("256"), "stop": json.RawMessage(`["END","DONE"]`)}},
+		{"Anthropic option names", "anthropic-compat", "/v1/messages", `"max_completion_tokens":256,"stop":["END","DONE"]`,
+			map[string]json.RawMessage{"max_tokens": json.RawMessage("256"), "stop_sequences": json.RawMessage(`["END","DONE"]`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan map[string]json.RawMessage, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					http.NotFound(w, r)
+					return
+				}
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				received <- body
+				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.model == "openai-compat" {
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n"))
+					return
+				}
+				_, _ = w.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"))
+			}))
+			defer upstream.Close()
+			t.Setenv("OPENAI_BASE_URL", upstream.URL)
+			t.Setenv("ANTHROPIC_BASE_URL", upstream.URL)
+			registry := acp.NewRegistry()
+			registry.MustRegister(adapters.NewOpenAICompatAdapter(adapters.WithHTTPAPIKey("test-key")))
+			registry.MustRegister(adapters.NewAnthropicCompatAdapter(adapters.WithHTTPAPIKey("test-key")))
+
+			w := postChat(server.New(registry), `{"model":"`+tc.model+`","messages":[{"role":"user","content":"hi"}],`+tc.options+`}`)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"content":"hello"`) {
+				t.Fatalf("unexpected completion: %d %s", w.Code, w.Body)
+			}
+			body := <-received
+			for _, key := range []string{"max_tokens", "max_completion_tokens", "stop", "stop_sequences"} {
+				if string(body[key]) != string(tc.want[key]) {
+					t.Errorf("%s = %s, want %s", key, body[key], tc.want[key])
+				}
+			}
+		})
 	}
 }
 
