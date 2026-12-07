@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -72,6 +73,7 @@ type Capabilities struct {
 	SupportsToolApproval     bool      `json:"supports_tool_approval"`
 	SupportsStructuredOutput bool      `json:"supports_structured_output"`
 	SupportsAutoApprove      bool      `json:"supports_auto_approve"`
+	SupportsChatOnly         bool      `json:"supports_chat_only,omitempty"`
 }
 
 // MCPServer describes an MCP server attached to an ACP session (passed in
@@ -101,13 +103,38 @@ type ModelLister interface {
 // SessionOptions configures a new or resumed ACP session.
 type SessionOptions struct {
 	// SessionID optionally resumes an existing backend session when non-empty.
-	SessionID  string            `json:"session_id,omitempty"`
-	WorkDir    string            `json:"work_dir,omitempty"`
-	Model      string            `json:"model,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
-	MCPServers []MCPServer       `json:"mcp_servers,omitempty"`
-	Ephemeral  bool              `json:"-"` // Discard adapter state on close.
+	SessionID    string            `json:"session_id,omitempty"`
+	WorkDir      string            `json:"work_dir,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	MCPServers   []MCPServer       `json:"mcp_servers,omitempty"`
+	Ephemeral    bool              `json:"-"` // Discard adapter state on close.
+	ChatMessages []ChatMessage     `json:"-"`
+}
+
+type ChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+const DefaultChatSystemPrompt = "You are a helpful assistant."
+
+func SplitChatMessages(messages []ChatMessage) (string, []ChatMessage) {
+	var system []string
+	history := make([]ChatMessage, 0, len(messages))
+	for _, message := range messages {
+		switch message.Role {
+		case "system", "developer":
+			system = append(system, message.Content)
+		default:
+			history = append(history, message)
+		}
+	}
+	if len(system) == 0 {
+		return DefaultChatSystemPrompt, history
+	}
+	return strings.Join(system, "\n\n"), history
 }
 
 // Session represents an initialized ACP session bound to an adapter.

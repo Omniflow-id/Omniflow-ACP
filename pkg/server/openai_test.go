@@ -226,7 +226,11 @@ func TestOpenAIChatForwardsLimitsToHTTPAdapters(t *testing.T) {
 			registry.MustRegister(adapters.NewOpenAICompatAdapter(adapters.WithHTTPAPIKey("test-key")))
 			registry.MustRegister(adapters.NewAnthropicCompatAdapter(adapters.WithHTTPAPIKey("test-key")))
 
-			w := postChat(server.New(registry), `{"model":"`+tc.model+`","messages":[{"role":"user","content":"hi"}],`+tc.options+`}`)
+			mode, err := server.WithOpenAIChatModes(registry, "chat", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := postChat(server.New(registry, mode), `{"model":"`+tc.model+`","messages":[{"role":"system","content":"Keep it brief"},{"role":"user","content":"first"},{"role":"assistant","content":"prior"},{"role":"user","content":"/model"}],`+tc.options+`}`)
 			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"content":"hello"`) {
 				t.Fatalf("unexpected completion: %d %s", w.Code, w.Body)
 			}
@@ -235,6 +239,20 @@ func TestOpenAIChatForwardsLimitsToHTTPAdapters(t *testing.T) {
 				if string(body[key]) != string(tc.want[key]) {
 					t.Errorf("%s = %s, want %s", key, body[key], tc.want[key])
 				}
+			}
+			wantMessages := []acp.ChatMessage{
+				{Role: "user", Content: "first"},
+				{Role: "assistant", Content: "prior"},
+				{Role: "user", Content: "/model"},
+			}
+			if tc.model == "openai-compat" {
+				wantMessages = append([]acp.ChatMessage{{Role: "system", Content: "Keep it brief"}}, wantMessages...)
+			} else if string(body["system"]) != `"Keep it brief"` {
+				t.Errorf("wrong Anthropic system prompt: %s", body["system"])
+			}
+			var messages []acp.ChatMessage
+			if err := json.Unmarshal(body["messages"], &messages); err != nil || !reflect.DeepEqual(messages, wantMessages) || body["tools"] != nil {
+				t.Errorf("unexpected upstream chat: messages=%s, tools=%s (%v)", body["messages"], body["tools"], err)
 			}
 		})
 	}
@@ -335,9 +353,13 @@ func TestOpenAIChatDisconnect(t *testing.T) {
 	registry := acp.NewRegistry()
 	closed := make(chan error, 1)
 	producerDone := make(chan struct{})
+	workspaces := make(chan string, 1)
 	registry.MustRegister(&chatTestAdapter{
 		name: "coding-agent",
-		init: func(acp.SessionOptions) (*acp.Session, error) { return &acp.Session{ID: "session"}, nil },
+		init: func(opts acp.SessionOptions) (*acp.Session, error) {
+			workspaces <- opts.WorkDir
+			return &acp.Session{ID: "session"}, nil
+		},
 		send: func(ctx context.Context, _ *acp.Session, _ acp.Request) (<-chan acp.Event, error) {
 			events := make(chan acp.Event)
 			go func() {
@@ -362,7 +384,11 @@ func TestOpenAIChatDisconnect(t *testing.T) {
 			return nil
 		},
 	})
-	ts := httptest.NewServer(server.New(registry))
+	modes, err := server.WithOpenAIChatModes(registry, "temporary", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server.New(registry, modes))
 	defer ts.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -389,5 +415,9 @@ func TestOpenAIChatDisconnect(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("adapter session was not closed after disconnect")
+	}
+	ts.Close()
+	if _, err := os.Stat(<-workspaces); !os.IsNotExist(err) {
+		t.Fatalf("workspace survived disconnect: %v", err)
 	}
 }

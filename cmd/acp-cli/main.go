@@ -558,11 +558,22 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
 	allowOrigin := fs.String("allow-origin", "*", "CORS Access-Control-Allow-Origin header")
+	openAIMode := fs.String("openai-mode", "agent", "default Chat Completions mode: agent, temporary, or chat")
+	var openAIOverrides []string
+	fs.Func("openai-adapter-mode", "override Chat Completions mode for adapter=mode (repeatable)", func(value string) error {
+		openAIOverrides = append(openAIOverrides, value)
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	gateway := server.New(reg, server.WithAllowOrigin(*allowOrigin))
+	modes, err := server.WithOpenAIChatModes(reg, *openAIMode, openAIOverrides)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	gateway := server.New(reg, server.WithAllowOrigin(*allowOrigin), modes)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           gateway,

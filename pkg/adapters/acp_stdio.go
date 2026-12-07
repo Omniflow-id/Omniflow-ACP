@@ -50,6 +50,7 @@ type ACPStdioConfig struct {
 	AuthMethod   string
 	ModelFlag    string
 	Capabilities acp.Capabilities
+	prepareChat  func(acp.SessionOptions) (*acpChatProcess, error)
 }
 
 // ACPStdioAdapter speaks standard Agent Client Protocol (JSON-RPC 2.0 over stdio)
@@ -64,6 +65,7 @@ type ACPStdioAdapter struct {
 // NewACPStdioAdapter builds an adapter for any ACP JSON-RPC 2.0 stdio server.
 func NewACPStdioAdapter(cfg ACPStdioConfig) *ACPStdioAdapter {
 	cfg.Capabilities.Transport = acp.TransportACPStdio
+	cfg.Capabilities.SupportsChatOnly = cfg.prepareChat != nil
 	if !cfg.Capabilities.SupportsStreaming {
 		cfg.Capabilities.SupportsStreaming = true
 	}
@@ -172,9 +174,28 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		args = append(args, a.cfg.ModelFlag, strings.TrimSpace(opts.Model))
 	}
 
-	proc, err := startACPProcess(ctx, path, args, cwd, opts.Env)
+	env := opts.Env
+	var chat *acpChatProcess
+	if len(opts.ChatMessages) > 0 {
+		if a.cfg.prepareChat == nil || opts.SessionID != "" || len(opts.MCPServers) > 0 {
+			return nil, acp.NewError(acp.CodeUnsupportedCapability, "adapter cannot start this chat-only session", acp.ErrUnsupportedCapability)
+		}
+		chat, err = a.cfg.prepareChat(opts)
+		if err != nil {
+			return nil, err
+		}
+		args = append(chat.args, args...)
+		env = chat.env
+	}
+	proc, err := startACPProcess(ctx, path, args, cwd, env)
 	if err != nil {
+		if chat != nil {
+			chat.cleanup()
+		}
 		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("failed to start %s: %v", a.cfg.Binary, err), acp.ErrAdapterUnavailable)
+	}
+	if chat != nil {
+		proc.cleanup = chat.cleanup
 	}
 
 	initRes, err := proc.initialize(ctx)
@@ -236,6 +257,12 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		sessionID = newRes.SessionID
 	}
 
+	if chat != nil {
+		if err := chat.verify(); err != nil {
+			proc.close()
+			return nil, err
+		}
+	}
 	models, cfgOptID, cfgValues := parseSessionModels(sessionRaw)
 	if strings.TrimSpace(opts.Model) != "" && strings.TrimSpace(a.cfg.ModelFlag) == "" {
 		_ = proc.applyModel(ctx, sessionID, strings.TrimSpace(opts.Model), cfgOptID, cfgValues)
@@ -255,6 +282,7 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 	a.sessions[sessionID] = &acpStdioSession{
 		session:   sess,
 		ephemeral: opts.Ephemeral,
+		chatOnly:  chat != nil,
 		proc:      proc,
 		models:    models,
 		cfgOptID:  cfgOptID,
@@ -302,11 +330,17 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 	proc := st.proc
 	cfgOptID := st.cfgOptID
 	cfgValues := st.cfgValues
+	chatOnly := st.chatOnly
 	runCtx, cancel := context.WithCancel(ctx)
 	st.cancel = cancel
 	a.mu.Unlock()
 
-	promptBlocks, err := buildACPPromptBlocks(req)
+	promptRequest := req
+	if chatOnly {
+		// The mod supplies the chat messages. A fixed prompt bypasses slash-command parsing.
+		promptRequest = acp.Request{Prompt: "Reply to the current chat."}
+	}
+	promptBlocks, err := buildACPPromptBlocks(promptRequest)
 	if err != nil {
 		cancel()
 		return nil, acp.NewError(acp.CodeInvalidRequest, err.Error(), acp.ErrInvalidRequest)
@@ -441,6 +475,7 @@ func (a *ACPStdioAdapter) CloseSession(ctx context.Context, sessionID string) er
 type acpStdioSession struct {
 	session   *acp.Session
 	ephemeral bool
+	chatOnly  bool
 	proc      *acpProcess
 	cancel    context.CancelFunc
 	closed    bool
@@ -526,6 +561,7 @@ type acpProcess struct {
 
 	closedOnce sync.Once
 	readDone   chan struct{}
+	cleanup    func()
 }
 
 func startACPProcess(ctx context.Context, binPath string, args []string, workDir string, env map[string]string) (*acpProcess, error) {
@@ -979,6 +1015,9 @@ func (p *acpProcess) cancelPending() {
 
 func (p *acpProcess) close() {
 	p.closedOnce.Do(func() {
+		if p.cleanup != nil {
+			defer p.cleanup()
+		}
 		_ = p.stdin.Close()
 		killProcessGroup(p.cmd)
 		_ = p.cmd.Wait()

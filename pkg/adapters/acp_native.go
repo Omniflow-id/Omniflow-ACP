@@ -86,9 +86,10 @@ func NewClineAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
 // Command Code's native stdio server (`cmd acp`).
 func NewCommandCodeACPAdapter(opts ...ACPStdioOption) *ACPStdioAdapter {
 	return newConfiguredACPAdapter(ACPStdioConfig{
-		Name:   "commandcode-acp",
-		Binary: "cmd",
-		Args:   []string{"acp"},
+		Name:        "commandcode-acp",
+		Binary:      "cmd",
+		Args:        []string{"acp"},
+		prepareChat: prepareCommandCodeChat,
 	}, opts...)
 }
 
