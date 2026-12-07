@@ -2,9 +2,11 @@ package server_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -388,7 +390,8 @@ func TestOpenAIChatDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(server.New(registry, modes))
+	var accessLog bytes.Buffer
+	ts := httptest.NewServer(server.New(registry, modes, server.WithAccessLogger(slog.New(slog.NewJSONHandler(&accessLog, nil)))))
 	defer ts.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -417,6 +420,9 @@ func TestOpenAIChatDisconnect(t *testing.T) {
 		t.Fatal("adapter session was not closed after disconnect")
 	}
 	ts.Close()
+	if entry := readAccessEntry(t, &accessLog); entry.Status != http.StatusOK || entry.Outcome != "canceled" {
+		t.Fatalf("wrong access log for closed stream: %s", accessLog.String())
+	}
 	if _, err := os.Stat(<-workspaces); !os.IsNotExist(err) {
 		t.Fatalf("workspace survived disconnect: %v", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -94,9 +95,10 @@ func (a *sessionApprovals) close() {
 // frontends (Web, Tauri, Electron, Python, Rust, Mobile) can orchestrate any
 // registered ACP, CLI, or BYOK HTTP adapter.
 type Server struct {
-	registry    *acp.Registry
-	allowOrigin string
-	openAIModes openAIChatModes
+	registry     *acp.Registry
+	allowOrigin  string
+	openAIModes  openAIChatModes
+	accessLogger *slog.Logger
 
 	mu       sync.RWMutex
 	sessions map[string]managedSession
@@ -140,6 +142,14 @@ func New(reg *acp.Registry, opts ...Option) *Server {
 
 // ServeHTTP implements http.Handler with CORS headers for local sidecar clients.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.accessLogger != nil {
+		s.serveWithAccessLog(w, r)
+		return
+	}
+	s.serveHTTP(w, r)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.allowOrigin != "" {
 		w.Header().Set("Access-Control-Allow-Origin", s.allowOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
@@ -440,10 +450,10 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeJSON(w http.ResponseWriter, status int, v any) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	return json.NewEncoder(w).Encode(v)
 }
 
 func writeACPError(w http.ResponseWriter, err error) {
