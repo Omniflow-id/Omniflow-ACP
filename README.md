@@ -102,6 +102,32 @@ Endpoints:
 - `POST /v1/sessions/{id}/cancel`
 - `DELETE /v1/sessions/{id}`
 
+### OpenAI SDK
+
+Start `acp-cli serve` from your agent's workspace. Set the SDK base URL to
+`http://127.0.0.1:8787/v1` and use an adapter name as the model.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="local")
+for chunk in client.chat.completions.create(
+    model="codex",
+    messages=[{"role": "user", "content": "Summarize this repository."}],
+    stream=True,
+):
+    if chunk.choices:
+        print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+`GET /v1/models` lists registered adapters. Use `acp-cli doctor --available-only`
+to check which are ready. `POST /v1/chat/completions` supports text strings
+with `system`, `developer`, `user`, and `assistant` roles and returns one
+choice as JSON or SSE. Send the full chat history with each request. The
+gateway uses the adapter's default permissions and denies interactive
+permission requests. `local` satisfies the SDK's API key requirement. The
+gateway relies on localhost access and does not validate this value.
+
 ### Interactive Tool Approval
 
 When an ACP agent requests permission to run a tool, the gateway emits a

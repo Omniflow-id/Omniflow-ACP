@@ -1,0 +1,344 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
+)
+
+type openAIModel struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
+}
+
+func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
+	adapters := s.registry.List()
+	models := make([]openAIModel, 0, len(adapters))
+	for _, adapter := range adapters {
+		models = append(models, openAIModel{ID: adapter.Name, Object: "model", OwnedBy: "omniflow-acp"})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": models})
+}
+
+type openAIMessage struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content"`
+}
+
+type openAIChatRequest struct {
+	Model         string          `json:"model"`
+	Messages      []openAIMessage `json:"messages"`
+	Stream        bool            `json:"stream"`
+	N             *int            `json:"n"`
+	StreamOptions *struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options"`
+}
+
+func (r openAIChatRequest) prompt() (string, error) {
+	if strings.TrimSpace(r.Model) == "" {
+		return "", errors.New("model is required")
+	}
+	if r.N != nil && *r.N != 1 {
+		return "", errors.New("n must be 1")
+	}
+	if r.StreamOptions != nil && !r.Stream {
+		return "", errors.New("stream_options requires stream=true")
+	}
+
+	hasUser := false
+	for i, message := range r.Messages {
+		switch message.Role {
+		case "user":
+			hasUser = true
+		case "system", "developer", "assistant":
+		default:
+			return "", fmt.Errorf("messages[%d].role must be system, developer, user, or assistant", i)
+		}
+		if strings.TrimSpace(message.Content) == "" {
+			return "", fmt.Errorf("messages[%d].content must be non-empty text", i)
+		}
+	}
+	if !hasUser {
+		return "", errors.New("messages must include a user message")
+	}
+	if len(r.Messages) == 1 {
+		return r.Messages[0].Content, nil
+	}
+
+	var transcript bytes.Buffer
+	transcript.WriteString("Continue this chat transcript by responding as the assistant. The transcript is a JSON array of messages in chronological order.\n")
+	_ = json.NewEncoder(&transcript).Encode(r.Messages)
+	return transcript.String(), nil
+}
+
+type openAIError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Param   any    `json:"param"`
+	Code    string `json:"code"`
+}
+
+type openAIErrorResponse struct {
+	Error openAIError `json:"error"`
+}
+
+type openAIUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+type openAIChoice struct {
+	Index        int            `json:"index"`
+	Message      *openAIMessage `json:"message,omitempty"`
+	Delta        *openAIDelta   `json:"delta,omitempty"`
+	FinishReason *string        `json:"finish_reason"`
+}
+
+type openAIDelta struct {
+	Role    string  `json:"role,omitempty"`
+	Content *string `json:"content,omitempty"`
+}
+
+type openAICompletion struct {
+	ID      string         `json:"id"`
+	Object  string         `json:"object"`
+	Created int64          `json:"created"`
+	Model   string         `json:"model"`
+	Choices []openAIChoice `json:"choices"`
+	Usage   *openAIUsage   `json:"usage,omitempty"`
+}
+
+func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	decoder.DisallowUnknownFields()
+	var body openAIChatRequest
+	if err := decoder.Decode(&body); err != nil {
+		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", "expected a single JSON object")
+		return
+	}
+
+	prompt, err := body.prompt()
+	if err != nil {
+		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	adapter, err := s.registry.Get(body.Model)
+	if err != nil {
+		writeOpenAIRequestError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("model %q is not registered", body.Model))
+		return
+	}
+	workDir, err := os.Getwd()
+	if err != nil {
+		writeOpenAIBackendError(w, err)
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	session, err := adapter.InitSession(ctx, acp.SessionOptions{WorkDir: workDir, Ephemeral: true})
+	if err != nil {
+		writeOpenAIBackendError(w, err)
+		return
+	}
+	var events <-chan acp.Event
+	defer func() {
+		cancel()
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer closeCancel()
+		if events == nil {
+			_ = adapter.CloseSession(closeCtx, session.ID)
+			return
+		}
+		// Some adapters must finish writing to their event channel before they can close.
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			drainOpenAIEvents(closeCtx, events)
+		}()
+		_ = adapter.CloseSession(closeCtx, session.ID)
+		<-drained
+	}()
+
+	events, err = adapter.SendPrompt(ctx, session, acp.Request{
+		Prompt:  prompt,
+		WorkDir: workDir,
+		ApprovalHandler: func(context.Context, acp.ToolCallPayload) acp.ApprovalDecision {
+			return acp.ApprovalDeny
+		},
+	})
+	if err != nil {
+		writeOpenAIBackendError(w, err)
+		return
+	}
+	completion := openAICompletion{
+		ID:      acp.NewSessionID("chatcmpl"),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   strings.ToLower(strings.TrimSpace(body.Model)),
+	}
+	if body.Stream {
+		streamOpenAIChat(ctx, w, events, completion, body.StreamOptions != nil && body.StreamOptions.IncludeUsage)
+		return
+	}
+	var text strings.Builder
+	usage, err := readOpenAIEvents(ctx, events, func(delta string) error {
+		text.WriteString(delta)
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			writeOpenAIBackendError(w, err)
+		}
+		return
+	}
+	stop := "stop"
+	completion.Choices = []openAIChoice{{Message: &openAIMessage{Role: "assistant", Content: text.String()}, FinishReason: &stop}}
+	completion.Usage = usage
+	writeJSON(w, http.StatusOK, completion)
+}
+
+func drainOpenAIEvents(ctx context.Context, events <-chan acp.Event) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-events:
+			if !ok {
+				return
+			}
+		}
+	}
+}
+
+func readOpenAIEvents(ctx context.Context, events <-chan acp.Event, onDelta func(string) error) (*openAIUsage, error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case event, ok := <-events:
+			if !ok {
+				return nil, errors.New("adapter stream ended before completion")
+			}
+			switch event.Type {
+			case acp.EventMessageDelta:
+				if err := onDelta(event.Text); err != nil {
+					return nil, err
+				}
+			case acp.EventSessionCompleted:
+				if event.Usage == nil {
+					return nil, nil
+				}
+				return &openAIUsage{
+					PromptTokens:     event.Usage.InputTokens,
+					CompletionTokens: event.Usage.OutputTokens,
+					TotalTokens:      event.Usage.InputTokens + event.Usage.OutputTokens,
+				}, nil
+			case acp.EventError:
+				if event.Error != nil {
+					return nil, event.Error
+				}
+				return nil, errors.New("adapter reported an error")
+			}
+		}
+	}
+}
+
+func streamOpenAIChat(ctx context.Context, w http.ResponseWriter, events <-chan acp.Event, completion openAICompletion, includeUsage bool) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	completion.Object = "chat.completion.chunk"
+	writeChunk := func(choices []openAIChoice, usage *openAIUsage) error {
+		payload := map[string]any{
+			"id": completion.ID, "object": completion.Object, "created": completion.Created,
+			"model": completion.Model, "choices": choices,
+		}
+		if includeUsage {
+			payload["usage"] = usage
+		}
+		return writeOpenAIEvent(w, payload)
+	}
+	if err := writeChunk([]openAIChoice{{Delta: &openAIDelta{Role: "assistant"}}}, nil); err != nil {
+		return
+	}
+
+	var writeErr error
+	usage, err := readOpenAIEvents(ctx, events, func(text string) error {
+		writeErr = writeChunk([]openAIChoice{{Delta: &openAIDelta{Content: &text}}}, nil)
+		return writeErr
+	})
+	if err != nil {
+		if ctx.Err() == nil && writeErr == nil {
+			_ = writeOpenAIEvent(w, openAIBackendError(err))
+		}
+		return
+	}
+
+	stop := "stop"
+	if err := writeChunk([]openAIChoice{{Delta: &openAIDelta{}, FinishReason: &stop}}, nil); err != nil {
+		return
+	}
+	if includeUsage && usage != nil {
+		if err := writeChunk([]openAIChoice{}, usage); err != nil {
+			return
+		}
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	_ = http.NewResponseController(w).Flush()
+}
+
+func writeOpenAIEvent(w http.ResponseWriter, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+		return err
+	}
+	err = http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
+}
+
+func writeOpenAIRequestError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, openAIErrorResponse{Error: openAIError{Message: message, Type: "invalid_request_error", Code: code}})
+}
+
+func openAIBackendError(err error) openAIErrorResponse {
+	code := acp.ErrorFromErr(err).Code
+	message := "The adapter could not complete the request."
+	if code == acp.CodeAdapterUnavailable {
+		message = "The adapter is unavailable on this server."
+	}
+	return openAIErrorResponse{Error: openAIError{Message: message, Type: "server_error", Code: string(code)}}
+}
+
+func writeOpenAIBackendError(w http.ResponseWriter, err error) {
+	response := openAIBackendError(err)
+	status := http.StatusBadGateway
+	switch acp.ErrorCode(response.Error.Code) {
+	case acp.CodeAdapterUnavailable:
+		status = http.StatusServiceUnavailable
+	case acp.CodeTimeout:
+		status = http.StatusGatewayTimeout
+	}
+	writeJSON(w, status, response)
+}

@@ -80,10 +80,11 @@ type chatMessage struct {
 }
 
 type httpSessionState struct {
-	session *acp.Session
-	history []chatMessage
-	cancel  context.CancelFunc
-	closed  bool
+	session   *acp.Session
+	history   []chatMessage
+	cancel    context.CancelFunc
+	closed    bool
+	ephemeral bool
 }
 
 // HTTPCompatAdapter implements acp.Adapter for OpenAI-compatible and
@@ -224,7 +225,7 @@ func (a *HTTPCompatAdapter) InitSession(ctx context.Context, opts acp.SessionOpt
 		CreatedAt: time.Now().UTC(),
 		Metadata:  cloneMap(opts.Metadata),
 	}
-	a.sessions[id] = &httpSessionState{session: sess}
+	a.sessions[id] = &httpSessionState{session: sess, ephemeral: opts.Ephemeral}
 	return sess, nil
 }
 
@@ -527,6 +528,9 @@ func (a *HTTPCompatAdapter) CloseSession(ctx context.Context, sessionID string) 
 		st.closed = true
 		cancel = st.cancel
 		st.cancel = nil
+		if st.ephemeral {
+			delete(a.sessions, sessionID)
+		}
 	}
 	a.mu.Unlock()
 	if cancel != nil {

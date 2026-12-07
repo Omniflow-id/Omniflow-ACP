@@ -254,6 +254,7 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 	a.mu.Lock()
 	a.sessions[sessionID] = &acpStdioSession{
 		session:   sess,
+		ephemeral: opts.Ephemeral,
 		proc:      proc,
 		models:    models,
 		cfgOptID:  cfgOptID,
@@ -314,12 +315,12 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 	ch := make(chan acp.Event, 32)
 
 	// Attach active event sink and permission policy for this turn.
-	proc.setTurnHandler(session.ID, req, ch)
+	proc.setTurnHandler(runCtx, session.ID, req, ch)
 
 	go func() {
 		defer close(ch)
-		defer cancel()
 		defer proc.clearTurnHandler()
+		defer cancel()
 		defer func() {
 			a.mu.Lock()
 			if cur, exists := a.sessions[session.ID]; exists && cur == st {
@@ -422,6 +423,9 @@ func (a *ACPStdioAdapter) CloseSession(ctx context.Context, sessionID string) er
 		st.cancel = nil
 		proc = st.proc
 		st.proc = nil
+		if st.ephemeral {
+			delete(a.sessions, sessionID)
+		}
 	}
 	a.mu.Unlock()
 
@@ -436,6 +440,7 @@ func (a *ACPStdioAdapter) CloseSession(ctx context.Context, sessionID string) er
 
 type acpStdioSession struct {
 	session   *acp.Session
+	ephemeral bool
 	proc      *acpProcess
 	cancel    context.CancelFunc
 	closed    bool
@@ -513,6 +518,7 @@ type acpProcess struct {
 
 	turnMu    sync.RWMutex
 	sessionID string
+	turnCtx   context.Context
 	req       acp.Request
 	events    chan<- acp.Event
 	loading   bool
@@ -642,9 +648,10 @@ func (p *acpProcess) writeJSON(v any) error {
 	return err
 }
 
-func (p *acpProcess) setTurnHandler(sessionID string, req acp.Request, ch chan<- acp.Event) {
+func (p *acpProcess) setTurnHandler(ctx context.Context, sessionID string, req acp.Request, ch chan<- acp.Event) {
 	p.turnMu.Lock()
 	p.sessionID = sessionID
+	p.turnCtx = ctx
 	p.req = req
 	p.events = ch
 	p.usage = nil
@@ -686,24 +693,26 @@ func (p *acpProcess) applyModel(ctx context.Context, sessionID, model, cfgOptID 
 func (p *acpProcess) clearTurnHandler() {
 	p.turnMu.Lock()
 	p.events = nil
+	p.turnCtx = nil
 	p.turnMu.Unlock()
 }
 
 func (p *acpProcess) emitEvent(ev acp.Event) {
 	p.turnMu.RLock()
-	ch := p.events
-	sid := p.sessionID
-	p.turnMu.RUnlock()
-	if ch == nil {
+	defer p.turnMu.RUnlock()
+	if p.events == nil {
 		return
 	}
 	if ev.SessionID == "" {
-		ev.SessionID = sid
+		ev.SessionID = p.sessionID
 	}
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
-	ch <- ev
+	select {
+	case p.events <- ev:
+	case <-p.turnCtx.Done():
+	}
 }
 
 func (p *acpProcess) readLoop(stdout io.Reader) {

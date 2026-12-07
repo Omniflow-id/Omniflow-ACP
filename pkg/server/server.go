@@ -127,6 +127,8 @@ func New(reg *acp.Registry, opts ...Option) *Server {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/adapters", s.handleAdapters)
 	s.mux.HandleFunc("GET /v1/doctor", s.handleDoctor)
+	s.mux.HandleFunc("GET /v1/models", s.handleOpenAIModels)
+	s.mux.HandleFunc("POST /v1/chat/completions", s.handleOpenAIChat)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/prompt", s.handlePrompt)
 	s.mux.HandleFunc("POST /v1/sessions/{id}/approvals/{callId}", s.handleApproval)
