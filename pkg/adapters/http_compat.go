@@ -74,17 +74,15 @@ type HTTPCompatConfig struct {
 	Client       *http.Client
 }
 
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
+type chatMessage = acp.ChatMessage
 
 type httpSessionState struct {
-	session   *acp.Session
-	history   []chatMessage
-	cancel    context.CancelFunc
-	closed    bool
-	ephemeral bool
+	session      *acp.Session
+	history      []chatMessage
+	cancel       context.CancelFunc
+	closed       bool
+	ephemeral    bool
+	chatMessages []chatMessage
 }
 
 // HTTPCompatAdapter implements acp.Adapter for OpenAI-compatible and
@@ -153,6 +151,7 @@ func (a *HTTPCompatAdapter) Capabilities() acp.Capabilities {
 		SupportsToolApproval:     false,
 		SupportsStructuredOutput: a.cfg.Protocol == httpProtoOpenAI,
 		SupportsAutoApprove:      false,
+		SupportsChatOnly:         true,
 	}
 }
 
@@ -225,7 +224,10 @@ func (a *HTTPCompatAdapter) InitSession(ctx context.Context, opts acp.SessionOpt
 		CreatedAt: time.Now().UTC(),
 		Metadata:  cloneMap(opts.Metadata),
 	}
-	a.sessions[id] = &httpSessionState{session: sess, ephemeral: opts.Ephemeral}
+	a.sessions[id] = &httpSessionState{
+		session: sess, ephemeral: opts.Ephemeral,
+		chatMessages: append([]chatMessage(nil), opts.ChatMessages...),
+	}
 	return sess, nil
 }
 
@@ -244,7 +246,12 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 		st = &httpSessionState{session: session}
 		a.sessions[session.ID] = st
 	}
-	historyCopy := append([]chatMessage(nil), st.history...)
+	messages := append([]chatMessage(nil), st.history...)
+	if len(st.chatMessages) == 0 {
+		messages = append(messages, chatMessage{Role: "user", Content: req.Prompt})
+	} else {
+		req.SystemPrompt, messages = acp.SplitChatMessages(st.chatMessages)
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	st.cancel = cancel
 	a.mu.Unlock()
@@ -277,9 +284,9 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 			err           error
 		)
 		if a.cfg.Protocol == httpProtoAnthropic {
-			assistantText, usage, err = a.streamAnthropic(runCtx, baseURL, apiKey, model, session.ID, historyCopy, req, ch)
+			assistantText, usage, err = a.streamAnthropic(runCtx, baseURL, apiKey, model, session.ID, messages, req, ch)
 		} else {
-			assistantText, usage, err = a.streamOpenAI(runCtx, baseURL, apiKey, model, session.ID, historyCopy, req, ch)
+			assistantText, usage, err = a.streamOpenAI(runCtx, baseURL, apiKey, model, session.ID, messages, req, ch)
 		}
 
 		if err != nil {
@@ -313,17 +320,14 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 	return ch, nil
 }
 
-func (a *HTTPCompatAdapter) streamOpenAI(ctx context.Context, baseURL, apiKey, model, sessionID string, history []chatMessage, req acp.Request, ch chan<- acp.Event) (string, *acp.Usage, error) {
-	msgs := make([]chatMessage, 0, len(history)+2)
+func (a *HTTPCompatAdapter) streamOpenAI(ctx context.Context, baseURL, apiKey, model, sessionID string, messages []chatMessage, req acp.Request, ch chan<- acp.Event) (string, *acp.Usage, error) {
 	if sys := strings.TrimSpace(req.SystemPrompt); sys != "" {
-		msgs = append(msgs, chatMessage{Role: "system", Content: sys})
+		messages = append([]chatMessage{{Role: "system", Content: sys}}, messages...)
 	}
-	msgs = append(msgs, history...)
-	msgs = append(msgs, chatMessage{Role: "user", Content: req.Prompt})
 
 	body := map[string]any{
 		"model":    model,
-		"messages": msgs,
+		"messages": messages,
 		"stream":   true,
 	}
 	if req.MaxCompletionTokens > 0 {
@@ -413,15 +417,11 @@ func (a *HTTPCompatAdapter) streamOpenAI(ctx context.Context, baseURL, apiKey, m
 	return full.String(), usage, nil
 }
 
-func (a *HTTPCompatAdapter) streamAnthropic(ctx context.Context, baseURL, apiKey, model, sessionID string, history []chatMessage, req acp.Request, ch chan<- acp.Event) (string, *acp.Usage, error) {
-	msgs := make([]chatMessage, 0, len(history)+1)
-	msgs = append(msgs, history...)
-	msgs = append(msgs, chatMessage{Role: "user", Content: req.Prompt})
-
+func (a *HTTPCompatAdapter) streamAnthropic(ctx context.Context, baseURL, apiKey, model, sessionID string, messages []chatMessage, req acp.Request, ch chan<- acp.Event) (string, *acp.Usage, error) {
 	body := map[string]any{
 		"model":      model,
 		"max_tokens": 4096,
-		"messages":   msgs,
+		"messages":   messages,
 		"stream":     true,
 	}
 	if req.MaxCompletionTokens > 0 {

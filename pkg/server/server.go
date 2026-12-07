@@ -96,6 +96,7 @@ func (a *sessionApprovals) close() {
 type Server struct {
 	registry    *acp.Registry
 	allowOrigin string
+	openAIModes openAIChatModes
 
 	mu       sync.RWMutex
 	sessions map[string]managedSession

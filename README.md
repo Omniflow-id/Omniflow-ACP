@@ -133,6 +133,26 @@ ones, including sampling parameters and client-supplied tool definitions. The
 HTTP provider adapters forward output token limits and stop sequences.
 CLI and ACP stdio adapters use the agent's defaults for these settings.
 
+### Chat Completions modes
+
+```bash
+acp-cli serve --openai-mode temporary --openai-adapter-mode commandcode-acp=chat
+```
+
+- `agent` is the default and runs the agent in the server's workspace.
+- `temporary` starts each request in a fresh empty directory. The agent can
+  still use its tools and user configuration. The directory sets the working
+  directory without providing an OS sandbox.
+- `chat` uses a fresh workspace, sends the supplied conversation and system
+  instructions (or a short default), and disables agent tools. It is supported by
+  `commandcode-acp`, `openai-compat`, and `anthropic-compat`.
+  Command Code uses `COMMAND_CODE_API_KEY` or its existing login and starts
+  with a separate temporary settings directory.
+
+Repeat `--openai-adapter-mode adapter=mode` to configure more adapters. These
+modes apply to `/v1/chat/completions`. See `supports_chat_only` in
+`GET /v1/adapters` to discover adapters supporting `chat`.
+
 ### Interactive Tool Approval
 
 When an ACP agent requests permission to run a tool, the gateway emits a

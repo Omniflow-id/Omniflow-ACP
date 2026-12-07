@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -37,12 +36,12 @@ type openAIMessage struct {
 }
 
 type openAIChatRequest struct {
-	Model               string          `json:"model"`
-	Messages            []openAIMessage `json:"messages"`
-	Stream              bool            `json:"stream"`
-	MaxTokens           json.RawMessage `json:"max_tokens"`
-	MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
-	Stop                json.RawMessage `json:"stop"`
+	Model               string            `json:"model"`
+	Messages            []acp.ChatMessage `json:"messages"`
+	Stream              bool              `json:"stream"`
+	MaxTokens           json.RawMessage   `json:"max_tokens"`
+	MaxCompletionTokens json.RawMessage   `json:"max_completion_tokens"`
+	Stop                json.RawMessage   `json:"stop"`
 	StreamOptions       *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
@@ -133,20 +132,31 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	adapter, err := s.registry.Get(body.Model)
+	model := strings.ToLower(strings.TrimSpace(body.Model))
+	adapter, err := s.registry.Get(model)
 	if err != nil {
 		writeOpenAIRequestError(w, http.StatusBadRequest, "model_not_found", fmt.Sprintf("model %q is not registered", body.Model))
 		return
 	}
-	workDir, err := os.Getwd()
+	mode := s.openAIModes.forAdapter(model)
+	if mode == openAIModeChat && !adapter.Capabilities().SupportsChatOnly {
+		writeOpenAIRequestError(w, http.StatusBadRequest, "unsupported_chat_mode", fmt.Sprintf("model %q does not support chat mode", model))
+		return
+	}
+	workDir, cleanup, err := openAIWorkspace(mode)
 	if err != nil {
 		writeOpenAIBackendError(w, err)
 		return
 	}
+	defer cleanup()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	session, err := adapter.InitSession(ctx, acp.SessionOptions{WorkDir: workDir, Ephemeral: true})
+	opts := acp.SessionOptions{WorkDir: workDir, Ephemeral: true}
+	if mode == openAIModeChat {
+		opts.ChatMessages = body.Messages
+	}
+	session, err := adapter.InitSession(ctx, opts)
 	if err != nil {
 		writeOpenAIBackendError(w, err)
 		return
@@ -191,7 +201,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		ID:      acp.NewSessionID("chatcmpl"),
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
-		Model:   strings.ToLower(strings.TrimSpace(body.Model)),
+		Model:   model,
 	}
 	if body.Stream {
 		streamOpenAIChat(ctx, w, events, completion, body.StreamOptions != nil && body.StreamOptions.IncludeUsage)
