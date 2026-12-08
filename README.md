@@ -92,6 +92,10 @@ acp-cli run --acp-cmd "codex-acp" "summarize git status"
 acp-cli serve --addr 127.0.0.1:8787
 ```
 
+CORS is disabled by default (`--allow-origin ""`), and cross-origin write requests are rejected unless explicitly allowed. Pass `--allow-origin <origin>` explicitly when a browser frontend needs cross-origin access.
+
+To require `Authorization: Bearer <token>` on all `/v1/*` routes (`GET /health` remains unauthenticated), set `ACP_SERVE_TOKEN` (preferred over `--auth-token <token>` so the secret is not exposed in process listings such as `ps`).
+
 Endpoints:
 - `GET /health`
 - `GET /v1/adapters`
@@ -128,8 +132,7 @@ to check which are ready. `POST /v1/chat/completions` supports text strings
 with `system`, `developer`, `user`, and `assistant` roles and returns one
 choice as JSON or SSE. Send the full chat history with each request. The
 gateway uses the adapter's default permissions and denies interactive
-permission requests. `local` satisfies the SDK's API key requirement. The
-gateway relies on localhost access and does not validate this value.
+permission requests. `local` satisfies the SDK's API key requirement when authentication is not enabled; if `--auth-token` or `ACP_SERVE_TOKEN` is configured, pass that token as `api_key`.
 
 The gateway accepts extra Chat Completions options and ignores unsupported
 ones, including sampling parameters and client-supplied tool definitions. The
