@@ -60,6 +60,7 @@ type ACPStdioAdapter struct {
 
 	mu       sync.Mutex
 	sessions map[string]*acpStdioSession
+	closed   closedSessionSet
 }
 
 // NewACPStdioAdapter builds an adapter for any ACP JSON-RPC 2.0 stdio server.
@@ -124,11 +125,13 @@ func (a *ACPStdioAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 
 	initRes, err := proc.initialize(probeCtx)
 	if err != nil {
+		acpErr := mapACPDoctorError(probeCtx, err)
 		return acp.HealthStatus{
 			Adapter:    a.cfg.Name,
-			Available:  true,
+			Available:  false,
 			BinaryPath: path,
-			Message:    fmt.Sprintf("binary found, initialize handshake failed: %v", err),
+			Message:    fmt.Sprintf("initialize handshake failed: %v", err),
+			Error:      acpErr,
 		}
 	}
 
@@ -279,6 +282,7 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 	}
 
 	a.mu.Lock()
+	a.closed.remove(sessionID)
 	a.sessions[sessionID] = &acpStdioSession{
 		session:   sess,
 		ephemeral: opts.Ephemeral,
@@ -298,7 +302,7 @@ func (a *ACPStdioAdapter) ListModels(ctx context.Context) ([]acp.ModelInfo, erro
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	sess, err := a.InitSession(probeCtx, acp.SessionOptions{})
+	sess, err := a.InitSession(probeCtx, acp.SessionOptions{Ephemeral: true})
 	if err != nil {
 		return nil, err
 	}
@@ -320,12 +324,20 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 	a.mu.Lock()
 	st, ok := a.sessions[session.ID]
 	if !ok {
+		closed := a.closed.has(session.ID)
 		a.mu.Unlock()
+		if closed {
+			return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
 		return nil, acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", session.ID), acp.ErrSessionNotFound)
 	}
 	if st.closed || st.proc == nil {
 		a.mu.Unlock()
 		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+	}
+	if st.inFlight {
+		a.mu.Unlock()
+		return nil, acp.NewError(acp.CodeInvalidRequest, "session already has an active prompt in flight", acp.ErrInvalidRequest)
 	}
 	proc := st.proc
 	cfgOptID := st.cfgOptID
@@ -333,7 +345,17 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 	chatOnly := st.chatOnly
 	runCtx, cancel := context.WithCancel(ctx)
 	st.cancel = cancel
+	st.inFlight = true
 	a.mu.Unlock()
+
+	releaseTurn := func() {
+		a.mu.Lock()
+		if cur, exists := a.sessions[session.ID]; exists && cur == st {
+			cur.cancel = nil
+			cur.inFlight = false
+		}
+		a.mu.Unlock()
+	}
 
 	promptRequest := req
 	if chatOnly {
@@ -343,6 +365,7 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 	promptBlocks, err := buildACPPromptBlocks(promptRequest)
 	if err != nil {
 		cancel()
+		releaseTurn()
 		return nil, acp.NewError(acp.CodeInvalidRequest, err.Error(), acp.ErrInvalidRequest)
 	}
 
@@ -353,15 +376,9 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 
 	go func() {
 		defer close(ch)
+		defer releaseTurn()
 		defer proc.clearTurnHandler()
 		defer cancel()
-		defer func() {
-			a.mu.Lock()
-			if cur, exists := a.sessions[session.ID]; exists && cur == st {
-				cur.cancel = nil
-			}
-			a.mu.Unlock()
-		}()
 
 		if m := strings.TrimSpace(req.Model); m != "" && strings.TrimSpace(a.cfg.ModelFlag) == "" {
 			_ = proc.applyModel(runCtx, session.ID, m, cfgOptID, cfgValues)
@@ -374,7 +391,9 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 
 		// Watch for context cancellation and send ACP session/cancel notification.
 		done := make(chan struct{})
+		cancelDone := make(chan struct{})
 		go func() {
+			defer close(cancelDone)
 			select {
 			case <-runCtx.Done():
 				_ = proc.notify("session/cancel", map[string]any{
@@ -387,24 +406,25 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 
 		rawResp, err := proc.call(runCtx, "session/prompt", params)
 		close(done)
+		<-cancelDone
 
 		if runCtx.Err() != nil {
-			ch <- acp.Event{
+			sendTerminalEvent(runCtx, ch, acp.Event{
 				Type:      acp.EventError,
 				SessionID: session.ID,
 				Timestamp: time.Now().UTC(),
 				Error:     acp.NewError(acp.CodeTimeout, "ACP prompt canceled or timed out", acp.ErrTimeout),
-			}
+			})
 			return
 		}
 
 		if err != nil {
-			ch <- acp.Event{
+			sendTerminalEvent(runCtx, ch, acp.Event{
 				Type:      acp.EventError,
 				SessionID: session.ID,
 				Timestamp: time.Now().UTC(),
 				Error:     mapACPInitError(err),
-			}
+			})
 			return
 		}
 
@@ -412,12 +432,12 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 		if usage == nil {
 			usage = proc.lastUsage()
 		}
-		ch <- acp.Event{
+		sendTerminalEvent(runCtx, ch, acp.Event{
 			Type:      acp.EventSessionCompleted,
 			SessionID: session.ID,
 			Timestamp: time.Now().UTC(),
 			Usage:     usage,
-		}
+		})
 	}()
 
 	return ch, nil
@@ -426,6 +446,7 @@ func (a *ACPStdioAdapter) SendPrompt(ctx context.Context, session *acp.Session, 
 func (a *ACPStdioAdapter) Cancel(ctx context.Context, sessionID string) error {
 	a.mu.Lock()
 	st, ok := a.sessions[sessionID]
+	closed := !ok && a.closed.has(sessionID)
 	var cancel context.CancelFunc
 	var proc *acpProcess
 	if ok {
@@ -435,6 +456,9 @@ func (a *ACPStdioAdapter) Cancel(ctx context.Context, sessionID string) error {
 	a.mu.Unlock()
 
 	if !ok {
+		if closed {
+			return acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
 		return acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", sessionID), acp.ErrSessionNotFound)
 	}
 	if proc != nil {
@@ -457,8 +481,9 @@ func (a *ACPStdioAdapter) CloseSession(ctx context.Context, sessionID string) er
 		st.cancel = nil
 		proc = st.proc
 		st.proc = nil
-		if st.ephemeral {
-			delete(a.sessions, sessionID)
+		delete(a.sessions, sessionID)
+		if !st.ephemeral {
+			a.closed.add(sessionID)
 		}
 	}
 	a.mu.Unlock()
@@ -478,6 +503,7 @@ type acpStdioSession struct {
 	chatOnly  bool
 	proc      *acpProcess
 	cancel    context.CancelFunc
+	inFlight  bool
 	closed    bool
 	models    []acp.ModelInfo
 	cfgOptID  string
@@ -523,33 +549,21 @@ type rpcResponse struct {
 	err    error
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
-}
-
 type acpProcess struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
-	stderrBuf syncBuffer
+	stderrBuf boundedBuffer
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[string]chan rpcResponse
+	pendingMu  sync.Mutex
+	pending    map[string]chan rpcResponse
+	readExited bool
+	readErr    error
 
 	turnMu    sync.RWMutex
 	sessionID string
@@ -559,6 +573,7 @@ type acpProcess struct {
 	loading   bool
 	usage     *acp.Usage
 
+	reqWG      sync.WaitGroup
 	closedOnce sync.Once
 	readDone   chan struct{}
 	cleanup    func()
@@ -589,15 +604,19 @@ func startACPProcess(ctx context.Context, binPath string, args []string, workDir
 		return nil, err
 	}
 
+	procCtx, procCancel := context.WithCancel(context.Background())
 	p := &acpProcess{
 		cmd:      cmd,
 		stdin:    stdin,
+		ctx:      procCtx,
+		cancel:   procCancel,
 		pending:  make(map[string]chan rpcResponse),
 		readDone: make(chan struct{}),
 	}
 	cmd.Stderr = &p.stderrBuf
 
 	if err := cmd.Start(); err != nil {
+		procCancel()
 		_ = stdin.Close()
 		return nil, err
 	}
@@ -637,6 +656,11 @@ func (p *acpProcess) call(ctx context.Context, method string, params any) (json.
 	respCh := make(chan rpcResponse, 1)
 
 	p.pendingMu.Lock()
+	if p.readExited {
+		err := p.readErr
+		p.pendingMu.Unlock()
+		return nil, err
+	}
 	p.pending[idKey] = respCh
 	p.pendingMu.Unlock()
 
@@ -734,9 +758,19 @@ func (p *acpProcess) clearTurnHandler() {
 }
 
 func (p *acpProcess) emitEvent(ev acp.Event) {
+	p.emitEventForTurn(nil, ev)
+}
+
+func (p *acpProcess) emitEventForTurn(expectedCtx context.Context, ev acp.Event) {
 	p.turnMu.RLock()
 	defer p.turnMu.RUnlock()
-	if p.events == nil {
+	if p.events == nil || p.turnCtx == nil {
+		return
+	}
+	if expectedCtx != nil && p.turnCtx != expectedCtx {
+		return
+	}
+	if p.turnCtx.Err() != nil || p.ctx.Err() != nil {
 		return
 	}
 	if ev.SessionID == "" {
@@ -748,6 +782,7 @@ func (p *acpProcess) emitEvent(ev acp.Event) {
 	select {
 	case p.events <- ev:
 	case <-p.turnCtx.Done():
+	case <-p.ctx.Done():
 	}
 }
 
@@ -771,12 +806,16 @@ func (p *acpProcess) readLoop(stdout io.Reader) {
 			idKey := normalizeRPCID(msg.ID)
 			p.pendingMu.Lock()
 			ch, ok := p.pending[idKey]
+			delete(p.pending, idKey)
 			p.pendingMu.Unlock()
 			if ok {
+				resp := rpcResponse{result: msg.Result}
 				if msg.Error != nil {
-					ch <- rpcResponse{err: msg.Error}
-				} else {
-					ch <- rpcResponse{result: msg.Result}
+					resp = rpcResponse{err: msg.Error}
+				}
+				select {
+				case ch <- resp:
+				default:
 				}
 			}
 			continue
@@ -784,7 +823,17 @@ func (p *acpProcess) readLoop(stdout io.Reader) {
 
 		// Server->client request (requires JSON-RPC response)
 		if msg.Method != "" && len(msg.ID) > 0 {
-			p.handleServerRequest(msg, line)
+			rawCopy := append([]byte(nil), line...)
+			p.turnMu.RLock()
+			turnCtx := p.turnCtx
+			req := p.req
+			sessionID := p.sessionID
+			p.turnMu.RUnlock()
+			p.reqWG.Add(1)
+			go func(m rpcMessage, raw []byte, tCtx context.Context, r acp.Request, sID string) {
+				defer p.reqWG.Done()
+				p.handleServerRequest(m, raw, tCtx, r, sID)
+			}(msg, rawCopy, turnCtx, req, sessionID)
 			continue
 		}
 
@@ -794,13 +843,22 @@ func (p *acpProcess) readLoop(stdout io.Reader) {
 		}
 	}
 
-	// Unblock any pending RPC calls if the server exited unexpectedly.
+	// Unblock any pending RPC calls if the server exited or scanner failed.
+	scanErr := scanner.Err()
 	stderrStr := strings.TrimSpace(p.stderrBuf.String())
 	eofErr := io.EOF
-	if stderrStr != "" {
+	if scanErr != nil {
+		if stderrStr != "" {
+			eofErr = fmt.Errorf("ACP stdio read error: %w (stderr: %s)", scanErr, stderrStr)
+		} else {
+			eofErr = fmt.Errorf("ACP stdio read error: %w", scanErr)
+		}
+	} else if stderrStr != "" {
 		eofErr = fmt.Errorf("ACP server closed stream: %s", stderrStr)
 	}
 	p.pendingMu.Lock()
+	p.readExited = true
+	p.readErr = eofErr
 	for id, ch := range p.pending {
 		select {
 		case ch <- rpcResponse{err: eofErr}:
@@ -880,16 +938,24 @@ func (p *acpProcess) handleSessionUpdate(paramsRaw json.RawMessage, rawLine []by
 	}
 }
 
-func (p *acpProcess) handleServerRequest(msg rpcMessage, rawLine []byte) {
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+func (p *acpProcess) handleServerRequest(msg rpcMessage, rawLine []byte, turnCtx context.Context, req acp.Request, sessionID string) {
 	if msg.Method != "session/request_permission" {
-		_ = p.writeJSON(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      json.RawMessage(msg.ID),
-			"error": map[string]any{
-				"code":    -32601,
-				"message": fmt.Sprintf("method %q not supported by client", msg.Method),
-			},
-		})
+		if p.ctx.Err() == nil {
+			_ = p.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(msg.ID),
+				"error": map[string]any{
+					"code":    -32601,
+					"message": fmt.Sprintf("method %q not supported by client", msg.Method),
+				},
+			})
+		}
 		return
 	}
 
@@ -901,11 +967,7 @@ func (p *acpProcess) handleServerRequest(msg rpcMessage, rawLine []byte) {
 			Kind       string          `json:"kind"`
 			RawInput   json.RawMessage `json:"rawInput"`
 		} `json:"toolCall"`
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Name     string `json:"name"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
+		Options []acpPermissionOption `json:"options"`
 	}
 	_ = json.Unmarshal(msg.Params, &permParams)
 
@@ -924,32 +986,42 @@ func (p *acpProcess) handleServerRequest(msg rpcMessage, rawLine []byte) {
 		Reason:    "ACP server requested tool permission",
 	}
 
-	rawCopy := make(json.RawMessage, len(rawLine))
-	copy(rawCopy, rawLine)
+	evSessionID := permParams.SessionID
+	if evSessionID == "" {
+		evSessionID = sessionID
+	}
 
-	p.emitEvent(acp.Event{
+	p.emitEventForTurn(turnCtx, acp.Event{
 		Type:      acp.EventToolApprovalRequired,
-		SessionID: permParams.SessionID,
+		SessionID: evSessionID,
 		Timestamp: time.Now().UTC(),
 		ToolCall:  &payload,
-		Raw:       rawCopy,
+		Raw:       json.RawMessage(rawLine),
 	})
 
-	p.turnMu.RLock()
-	req := p.req
-	p.turnMu.RUnlock()
+	approvalCtx := turnCtx
+	if approvalCtx == nil {
+		approvalCtx = p.ctx
+	} else {
+		var cancelApproval context.CancelFunc
+		approvalCtx, cancelApproval = context.WithCancel(turnCtx)
+		stop := context.AfterFunc(p.ctx, cancelApproval)
+		defer func() {
+			stop()
+			cancelApproval()
+		}()
+	}
 
 	decision := acp.ApprovalDeny
 	if req.PermissionMode == acp.PermissionModeAuto {
 		decision = acp.ApprovalAllowOnce
-	} else if req.ApprovalHandler != nil {
-		decision = req.ApprovalHandler(context.Background(), payload)
+	} else if req.ApprovalHandler != nil && approvalCtx.Err() == nil {
+		decision = req.ApprovalHandler(approvalCtx, payload)
 	}
 
 	var outcome map[string]any
-	if decision == acp.ApprovalAllowOnce || decision == acp.ApprovalAllowAlways {
-		selectedID := pickPermissionOption(permParams.Options, decision)
-		if selectedID != "" {
+	if approvalCtx.Err() == nil {
+		if selectedID := pickPermissionOption(permParams.Options, decision); selectedID != "" {
 			outcome = map[string]any{
 				"outcome":  "selected",
 				"optionId": selectedID,
@@ -960,6 +1032,9 @@ func (p *acpProcess) handleServerRequest(msg rpcMessage, rawLine []byte) {
 		outcome = map[string]any{"outcome": "cancelled"}
 	}
 
+	if p.ctx.Err() != nil {
+		return
+	}
 	_ = p.writeJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(msg.ID),
@@ -969,34 +1044,32 @@ func (p *acpProcess) handleServerRequest(msg rpcMessage, rawLine []byte) {
 	})
 }
 
-func pickPermissionOption(options []struct {
-	OptionID string `json:"optionId"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-}, decision acp.ApprovalDecision) string {
-	preferred := "allow_once"
-	fallback := "allow_always"
-	if decision == acp.ApprovalAllowAlways {
-		preferred = "allow_always"
-		fallback = "allow_once"
+func pickPermissionOption(options []acpPermissionOption, decision acp.ApprovalDecision) string {
+	var preferred, fallback, prefix string
+	switch decision {
+	case acp.ApprovalAllowOnce:
+		preferred, fallback, prefix = "allow_once", "allow_always", "allow"
+	case acp.ApprovalAllowAlways:
+		preferred, fallback, prefix = "allow_always", "allow_once", "allow"
+	case acp.ApprovalDeny:
+		preferred, fallback, prefix = "reject_once", "reject_always", "reject"
+	default:
+		return ""
 	}
 	for _, opt := range options {
-		if opt.Kind == preferred {
+		if opt.Kind == preferred && opt.OptionID != "" {
 			return opt.OptionID
 		}
 	}
 	for _, opt := range options {
-		if opt.Kind == fallback {
+		if opt.Kind == fallback && opt.OptionID != "" {
 			return opt.OptionID
 		}
 	}
 	for _, opt := range options {
-		if strings.HasPrefix(opt.Kind, "allow") {
+		if strings.HasPrefix(opt.Kind, prefix) && opt.OptionID != "" {
 			return opt.OptionID
 		}
-	}
-	if len(options) > 0 {
-		return options[0].OptionID
 	}
 	return ""
 }
@@ -1018,16 +1091,29 @@ func (p *acpProcess) close() {
 		if p.cleanup != nil {
 			defer p.cleanup()
 		}
-		_ = p.stdin.Close()
+		p.cancel()
+		p.cancelPending()
 		killProcessGroup(p.cmd)
+		_ = p.stdin.Close()
 		_ = p.cmd.Wait()
 		<-p.readDone
+		p.reqWG.Wait()
 	})
 }
 
 func normalizeRPCID(raw json.RawMessage) string {
 	s := strings.TrimSpace(string(raw))
 	return strings.Trim(s, `"`)
+}
+
+func mapACPDoctorError(ctx context.Context, err error) *acp.Error {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return acp.NewError(acp.CodeTimeout, fmt.Sprintf("initialize handshake failed: %v", err), acp.ErrTimeout)
+	}
+	if looksLikeAuthError(err.Error()) {
+		return acp.NewError(acp.CodeAuthFailed, fmt.Sprintf("initialize handshake failed: %v", err), acp.ErrAuthFailed)
+	}
+	return acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("initialize handshake failed: %v", err), acp.ErrAdapterUnavailable)
 }
 
 func mapACPInitError(err error) *acp.Error {

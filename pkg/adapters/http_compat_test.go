@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp/acptest"
@@ -143,5 +144,119 @@ func TestAnthropicCompatAdapterStreamingAndConformance(t *testing.T) {
 			adapters.WithHTTPBaseURL(srv.URL),
 			adapters.WithHTTPAPIKey("ant-key"),
 		)
+	})
+}
+
+func TestHTTPCompatConcurrentGuardAndAbandonedConsumer(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if r.Header.Get("X-Mode") == "flood" || r.URL.Path == "/v1/messages" {
+			// Emit > 100 chunks to overflow the 32-element event channel.
+			for i := 0; i < 120; i++ {
+				if r.Context().Err() != nil {
+					return
+				}
+				if r.URL.Path == "/v1/messages" {
+					fmt.Fprintf(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"c%d\"}}\n\n", i)
+				} else {
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"c%d\"}}]}\n\n", i)
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			<-r.Context().Done()
+			return
+		}
+		started <- struct{}{}
+		select {
+		case <-release:
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n")
+			fmt.Fprintf(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("concurrent_send_prompt_rejected", func(t *testing.T) {
+		ad := adapters.NewOpenAICompatAdapter(
+			adapters.WithHTTPBaseURL(srv.URL),
+			adapters.WithHTTPAPIKey("test-key"),
+		)
+		sess, err := ad.InitSession(context.Background(), acp.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ad.CloseSession(context.Background(), sess.ID) }()
+
+		ch1, err := ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "turn1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-started
+
+		_, err = ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "turn2"})
+		if !errors.Is(err, acp.ErrInvalidRequest) {
+			t.Fatalf("concurrent SendPrompt err = %v, want ErrInvalidRequest", err)
+		}
+
+		close(release)
+		for range ch1 {
+		}
+
+		// Turn after completion succeeds.
+		ch2, err := ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "turn3"})
+		if err != nil {
+			t.Fatalf("subsequent SendPrompt failed: %v", err)
+		}
+		for range ch2 {
+		}
+	})
+
+	t.Run("abandoned_consumer_exits_on_cancel_and_releases_in_flight", func(t *testing.T) {
+		ad := adapters.NewAnthropicCompatAdapter(
+			adapters.WithHTTPBaseURL(srv.URL),
+			adapters.WithHTTPAPIKey("ant-key"),
+		)
+		sess, err := ad.InitSession(context.Background(), acp.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ad.CloseSession(context.Background(), sess.ID) }()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		// Intentionally do NOT drain ch.
+		ch, err := ad.SendPrompt(ctx, sess, acp.Request{Prompt: "flood"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+
+		// Even without draining ch, the goroutine must time out its terminal send
+		// and release inFlight so CloseSession/subsequent checks do not hang.
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			ch2, err2 := ad.SendPrompt(ctx2, sess, acp.Request{Prompt: "after-abandon"})
+			if err2 == nil {
+				cancel2()
+				for range ch2 {
+				}
+				break
+			}
+			cancel2()
+			if time.Now().After(deadline) {
+				t.Fatalf("abandoned HTTP SendPrompt goroutine did not release inFlight: %v", err2)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = ch
 	})
 }

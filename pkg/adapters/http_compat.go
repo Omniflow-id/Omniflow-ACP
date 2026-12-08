@@ -80,6 +80,7 @@ type httpSessionState struct {
 	session      *acp.Session
 	history      []chatMessage
 	cancel       context.CancelFunc
+	inFlight     bool
 	closed       bool
 	ephemeral    bool
 	chatMessages []chatMessage
@@ -93,6 +94,7 @@ type HTTPCompatAdapter struct {
 
 	mu       sync.Mutex
 	sessions map[string]*httpSessionState
+	closed   closedSessionSet
 }
 
 // NewOpenAICompatAdapter creates an adapter targeting any OpenAI-compatible
@@ -224,6 +226,7 @@ func (a *HTTPCompatAdapter) InitSession(ctx context.Context, opts acp.SessionOpt
 		CreatedAt: time.Now().UTC(),
 		Metadata:  cloneMap(opts.Metadata),
 	}
+	a.closed.remove(id)
 	a.sessions[id] = &httpSessionState{
 		session: sess, ephemeral: opts.Ephemeral,
 		chatMessages: append([]chatMessage(nil), opts.ChatMessages...),
@@ -237,10 +240,18 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 	}
 
 	a.mu.Lock()
+	if a.closed.has(session.ID) {
+		a.mu.Unlock()
+		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+	}
 	st, ok := a.sessions[session.ID]
 	if ok && st.closed {
 		a.mu.Unlock()
 		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+	}
+	if ok && st.inFlight {
+		a.mu.Unlock()
+		return nil, acp.NewError(acp.CodeInvalidRequest, "session already has an active prompt in flight", acp.ErrInvalidRequest)
 	}
 	if !ok {
 		st = &httpSessionState{session: session}
@@ -254,11 +265,22 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	st.cancel = cancel
+	st.inFlight = true
 	a.mu.Unlock()
+
+	releaseTurn := func() {
+		a.mu.Lock()
+		if cur, exists := a.sessions[session.ID]; exists && cur == st {
+			cur.cancel = nil
+			cur.inFlight = false
+		}
+		a.mu.Unlock()
+	}
 
 	baseURL, apiKey, defaultModel := a.resolveEndpoint(req.Env)
 	if apiKey == "" {
 		cancel()
+		releaseTurn()
 		return nil, acp.NewError(acp.CodeAuthFailed, fmt.Sprintf("%s is required", a.cfg.APIKeyEnv), acp.ErrAuthFailed)
 	}
 	model := resolveModel(session, req)
@@ -269,14 +291,8 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 	ch := make(chan acp.Event, 32)
 	go func() {
 		defer close(ch)
+		defer releaseTurn()
 		defer cancel()
-		defer func() {
-			a.mu.Lock()
-			if cur, exists := a.sessions[session.ID]; exists && cur == st {
-				cur.cancel = nil
-			}
-			a.mu.Unlock()
-		}()
 
 		var (
 			assistantText string
@@ -291,12 +307,12 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 
 		if err != nil {
 			acpErr := classifyHTTPError(runCtx, err)
-			ch <- acp.Event{
+			sendTerminalEvent(runCtx, ch, acp.Event{
 				Type:      acp.EventError,
 				SessionID: session.ID,
 				Timestamp: time.Now().UTC(),
 				Error:     acpErr,
-			}
+			})
 			return
 		}
 
@@ -309,12 +325,12 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 		}
 		a.mu.Unlock()
 
-		ch <- acp.Event{
+		sendTerminalEvent(runCtx, ch, acp.Event{
 			Type:      acp.EventSessionCompleted,
 			SessionID: session.ID,
 			Timestamp: time.Now().UTC(),
 			Usage:     usage,
-		}
+		})
 	}()
 
 	return ch, nil
@@ -401,12 +417,14 @@ func (a *HTTPCompatAdapter) streamOpenAI(ctx context.Context, baseURL, apiKey, m
 		for _, c := range chunk.Choices {
 			if c.Delta.Content != "" {
 				full.WriteString(c.Delta.Content)
-				ch <- acp.Event{
+				if !sendEvent(ctx, ch, acp.Event{
 					Type:      acp.EventMessageDelta,
 					SessionID: sessionID,
 					Timestamp: time.Now().UTC(),
 					Text:      c.Delta.Content,
 					Raw:       json.RawMessage(data),
+				}) {
+					return "", nil, ctx.Err()
 				}
 			}
 		}
@@ -504,12 +522,14 @@ func (a *HTTPCompatAdapter) streamAnthropic(ctx context.Context, baseURL, apiKey
 		}
 		if ev.Type == "content_block_delta" && ev.Delta != nil && ev.Delta.Text != "" {
 			full.WriteString(ev.Delta.Text)
-			ch <- acp.Event{
+			if !sendEvent(ctx, ch, acp.Event{
 				Type:      acp.EventMessageDelta,
 				SessionID: sessionID,
 				Timestamp: time.Now().UTC(),
 				Text:      ev.Delta.Text,
 				Raw:       json.RawMessage(data),
+			}) {
+				return "", nil, ctx.Err()
 			}
 		}
 	}
@@ -522,12 +542,16 @@ func (a *HTTPCompatAdapter) streamAnthropic(ctx context.Context, baseURL, apiKey
 func (a *HTTPCompatAdapter) Cancel(ctx context.Context, sessionID string) error {
 	a.mu.Lock()
 	st, ok := a.sessions[sessionID]
+	closed := !ok && a.closed.has(sessionID)
 	var cancel context.CancelFunc
 	if ok {
 		cancel = st.cancel
 	}
 	a.mu.Unlock()
 	if !ok {
+		if closed {
+			return acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
 		return acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", sessionID), acp.ErrSessionNotFound)
 	}
 	if cancel != nil {
@@ -544,8 +568,9 @@ func (a *HTTPCompatAdapter) CloseSession(ctx context.Context, sessionID string) 
 		st.closed = true
 		cancel = st.cancel
 		st.cancel = nil
-		if st.ephemeral {
-			delete(a.sessions, sessionID)
+		delete(a.sessions, sessionID)
+		if !st.ephemeral {
+			a.closed.add(sessionID)
 		}
 	}
 	a.mu.Unlock()
