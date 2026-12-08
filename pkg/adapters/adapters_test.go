@@ -1,8 +1,10 @@
 package adapters_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -269,5 +271,284 @@ func TestDefaultRegistryContainsAllAdapters(t *testing.T) {
 		if list[i].Name != name {
 			t.Errorf("List[%d] = %q, want %q", i, list[i].Name, name)
 		}
+	}
+}
+
+// TestHelperCLIBinary serves as a portable subprocess for CLI adapter behavioral tests.
+func TestHelperCLIBinary(t *testing.T) {
+	mode := os.Getenv("GO_WANT_CLI_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "oversized-line":
+		// Write > 4 MiB on one line (exceeds bufio.Scanner limit) and exit 0.
+		_, _ = os.Stdout.WriteString(`{"text":"`)
+		_, _ = os.Stdout.WriteString(strings.Repeat("a", 4*1024*1024+1024))
+		_, _ = os.Stdout.WriteString("\"}\n")
+		os.Exit(0)
+	case "noisy-stderr":
+		_, _ = os.Stderr.WriteString(strings.Repeat("Z", 256*1024))
+		_, _ = os.Stderr.WriteString("\nCLI_STDERR_TAIL_MARKER: 401 Unauthorized\n")
+		os.Exit(1)
+	case "flood":
+		for i := 0; i < 120; i++ {
+			_, _ = fmt.Fprintf(os.Stdout, "line-%d\n", i)
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	case "slow":
+		time.Sleep(5 * time.Second)
+		os.Exit(0)
+	}
+	os.Exit(0)
+}
+
+func newHelperCLIAdapter(t *testing.T, mode string, cleanup func()) *adapters.CLIAdapter {
+	t.Helper()
+	t.Setenv("GO_WANT_CLI_HELPER", mode)
+	return adapters.NewCLIAdapter(adapters.CLIAdapterConfig{
+		Name:   "helper-cli",
+		Binary: os.Args[0],
+		Capabilities: acp.Capabilities{
+			SupportsStreaming: true,
+		},
+		BuildCommand: func(session *acp.Session, req acp.Request) (adapters.CommandSpec, error) {
+			return adapters.CommandSpec{
+				Args:    []string{"-test.run=TestHelperCLIBinary"},
+				Cleanup: cleanup,
+			}, nil
+		},
+	})
+}
+
+func TestCLIScannerErrAndBoundedStderr(t *testing.T) {
+	t.Run("oversized_line_emits_error_without_deadlock", func(t *testing.T) {
+		a := newHelperCLIAdapter(t, "oversized-line", nil)
+		sess, err := a.InitSession(context.Background(), acp.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ch, err := a.SendPrompt(ctx, sess, acp.Request{Prompt: "big"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotErr *acp.Error
+		var completed bool
+		for ev := range ch {
+			if ev.Type == acp.EventError {
+				gotErr = ev.Error
+			}
+			if ev.Type == acp.EventSessionCompleted {
+				completed = true
+			}
+		}
+		if completed {
+			t.Fatal("expected EventError on oversized stdout line, not EventSessionCompleted")
+		}
+		if !errors.Is(gotErr, bufio.ErrTooLong) {
+			t.Fatalf("got error %v, want bufio.ErrTooLong", gotErr)
+		}
+	})
+
+	t.Run("stderr_is_bounded_tail", func(t *testing.T) {
+		a := newHelperCLIAdapter(t, "noisy-stderr", nil)
+		sess, err := a.InitSession(context.Background(), acp.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := a.SendPrompt(context.Background(), sess, acp.Request{Prompt: "fail"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotErr *acp.Error
+		for ev := range ch {
+			if ev.Type == acp.EventError {
+				gotErr = ev.Error
+			}
+		}
+		if !errors.Is(gotErr, acp.ErrAuthFailed) {
+			t.Fatalf("got error %v, want ErrAuthFailed from stderr tail", gotErr)
+		}
+		if !strings.Contains(gotErr.Message, "CLI_STDERR_TAIL_MARKER") {
+			t.Fatalf("missing tail marker in stderr error")
+		}
+		if len(gotErr.Message) > 70*1024 {
+			t.Fatalf("stderr error message exceeded cap: len=%d", len(gotErr.Message))
+		}
+	})
+}
+
+func TestCLIAbandonedConsumerRunsCleanupAndReapsChild(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "spec-cleanup.tmp")
+	if err := os.WriteFile(tmpFile, []byte("temp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleaned := make(chan struct{})
+	a := newHelperCLIAdapter(t, "flood", func() {
+		_ = os.Remove(tmpFile)
+		close(cleaned)
+	})
+	sess, err := a.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.CloseSession(context.Background(), sess.ID) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Intentionally abandon ch without draining it.
+	_, err = a.SendPrompt(ctx, sess, acp.Request{Prompt: "flood"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Let the subprocess fill the channel buffer, then cancel.
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-cleaned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("spec.Cleanup() did not run for abandoned consumer; goroutine or child leaked")
+	}
+	if _, err := os.Stat(tmpFile); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file to be removed by spec.Cleanup(), stat err=%v", err)
+	}
+}
+
+func TestCLIConcurrentSendPromptGuard(t *testing.T) {
+	a := newHelperCLIAdapter(t, "slow", nil)
+	sess, err := a.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.CloseSession(context.Background(), sess.ID) }()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ch1, err := a.SendPrompt(ctx1, sess, acp.Request{Prompt: "turn1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = a.SendPrompt(context.Background(), sess, acp.Request{Prompt: "turn2"})
+	if !errors.Is(err, acp.ErrInvalidRequest) {
+		t.Fatalf("concurrent SendPrompt err = %v, want ErrInvalidRequest", err)
+	}
+
+	cancel1()
+	for range ch1 {
+	}
+
+	// Subsequent turn after first finishes must succeed.
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel3()
+	ch3, err := a.SendPrompt(ctx3, sess, acp.Request{Prompt: "turn3"})
+	if err != nil {
+		t.Fatalf("SendPrompt after previous turn finished failed: %v", err)
+	}
+	for range ch3 {
+	}
+}
+
+func TestCLIDoctorFalsePositiveAndTimeoutKill(t *testing.T) {
+	t.Run("nonzero_empty_output_reports_unavailable", func(t *testing.T) {
+		stub := writeStubBinary(t, `exit 1`)
+		a := adapters.NewClaudeAdapter(adapters.WithBinary(stub))
+		st := a.Doctor(context.Background())
+		if st.Available {
+			t.Fatalf("Doctor expected Available=false on non-zero empty version probe, got %+v", st)
+		}
+		if st.Error == nil || !errors.Is(st.Error, acp.ErrAdapterUnavailable) {
+			t.Fatalf("Doctor expected ErrAdapterUnavailable, got %+v", st.Error)
+		}
+	})
+
+	t.Run("nonzero_with_stderr_text_reports_unavailable", func(t *testing.T) {
+		stub := writeStubBinary(t, `
+echo "dyld: library not loaded: broken.dylib" >&2
+exit 1
+`)
+		a := adapters.NewClaudeAdapter(adapters.WithBinary(stub))
+		st := a.Doctor(context.Background())
+		if st.Available {
+			t.Fatalf("Doctor expected Available=false on non-zero stderr probe, got %+v", st)
+		}
+		if st.Version != "" {
+			t.Fatalf("Doctor expected empty Version on failure, got %q", st.Version)
+		}
+		if st.Error == nil || !errors.Is(st.Error, acp.ErrAdapterUnavailable) {
+			t.Fatalf("Doctor expected ErrAdapterUnavailable, got %+v", st.Error)
+		}
+		if !strings.Contains(st.Error.Message, "broken.dylib") {
+			t.Fatalf("Doctor error message = %q, want stderr detail", st.Error.Message)
+		}
+	})
+
+	t.Run("timeout_kills_process_group_promptly", func(t *testing.T) {
+		stub := writeStubBinary(t, `
+sleep 30 &
+sleep 30
+`)
+		a := adapters.NewClaudeAdapter(adapters.WithBinary(stub))
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		st := a.Doctor(ctx)
+		elapsed := time.Since(start)
+
+		if st.Available {
+			t.Fatalf("Doctor expected Available=false on timeout, got %+v", st)
+		}
+		if st.Error == nil || !errors.Is(st.Error, acp.ErrTimeout) {
+			t.Fatalf("Doctor expected ErrTimeout, got %+v", st.Error)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Doctor timeout took too long (%v); process group may not have been killed", elapsed)
+		}
+	})
+}
+
+func TestMockConcurrentSendPromptGuardAndTerminalDelivery(t *testing.T) {
+	m := adapters.NewMockAdapter(5 * time.Millisecond)
+	sess, err := m.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.CloseSession(context.Background(), sess.ID) }()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ch1, err := m.SendPrompt(ctx1, sess, acp.Request{Prompt: "slow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = m.SendPrompt(context.Background(), sess, acp.Request{Prompt: "concurrent"})
+	if !errors.Is(err, acp.ErrInvalidRequest) {
+		t.Fatalf("concurrent SendPrompt err = %v, want ErrInvalidRequest", err)
+	}
+
+	cancel1()
+	var terminalCount int
+	for ev := range ch1 {
+		if ev.Type.Terminal() {
+			terminalCount++
+		}
+	}
+	if terminalCount != 1 {
+		t.Fatalf("terminal event count on canceled mock turn = %d, want 1", terminalCount)
+	}
+
+	// Next turn succeeds after inFlight clears.
+	ch2, err := m.SendPrompt(context.Background(), sess, acp.Request{Prompt: "ok"})
+	if err != nil {
+		t.Fatalf("subsequent SendPrompt failed: %v", err)
+	}
+	for range ch2 {
 	}
 }
