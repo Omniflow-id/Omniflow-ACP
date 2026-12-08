@@ -142,14 +142,24 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	if access != nil {
 		access.outcome = "error"
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
-	var body openAIChatRequest
-	if err := decoder.Decode(&body); err != nil {
-		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	if s.isClosing() {
+		writeJSON(w, http.StatusServiceUnavailable, openAIErrorResponse{
+			Error: openAIError{
+				Message: "server is shutting down",
+				Type:    "server_error",
+				Code:    string(acp.CodeAdapterUnavailable),
+			},
+		})
 		return
 	}
-	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
-		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", "expected a single JSON object")
+	var body openAIChatRequest
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeOpenAIRequestError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large")
+			return
+		}
+		writeOpenAIRequestError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 
@@ -203,7 +213,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		drained := make(chan struct{})
 		go func() {
 			defer close(drained)
-			drainOpenAIEvents(closeCtx, events)
+			drainEvents(closeCtx, events)
 		}()
 		_ = adapter.CloseSession(closeCtx, session.ID)
 		<-drained
@@ -275,19 +285,6 @@ func openAIStopSequences(raw json.RawMessage) []string {
 		return []string{sequence}
 	}
 	return nil
-}
-
-func drainOpenAIEvents(ctx context.Context, events <-chan acp.Event) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case _, ok := <-events:
-			if !ok {
-				return
-			}
-		}
-	}
 }
 
 func readOpenAIEvents(ctx context.Context, events <-chan acp.Event, onDelta func(string) error) (*openAIUsage, error) {
@@ -365,7 +362,7 @@ func streamOpenAIChat(ctx context.Context, w http.ResponseWriter, events <-chan 
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return usage, err
 	}
-	return usage, flushOpenAIStream(w)
+	return usage, flushStream(w)
 }
 
 func writeOpenAIEvent(w http.ResponseWriter, payload any) error {
@@ -376,15 +373,7 @@ func writeOpenAIEvent(w http.ResponseWriter, payload any) error {
 	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 		return err
 	}
-	return flushOpenAIStream(w)
-}
-
-func flushOpenAIStream(w http.ResponseWriter) error {
-	err := http.NewResponseController(w).Flush()
-	if errors.Is(err, http.ErrNotSupported) {
-		return nil
-	}
-	return err
+	return flushStream(w)
 }
 
 func writeOpenAIRequestError(w http.ResponseWriter, status int, code, message string) {
