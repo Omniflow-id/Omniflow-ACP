@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -379,6 +380,9 @@ func TestCLIServeHardening(t *testing.T) {
 		reg.MustRegister(adapters.NewMockAdapter(1 * time.Millisecond))
 
 		baseURL, client, stop := startTestServe(t, reg, "--access-log")
+		if _, exists := os.LookupEnv("ACP_SERVE_TOKEN"); exists {
+			t.Error("serve left ACP_SERVE_TOKEN in the environment inherited by subprocesses")
+		}
 
 		// /health remains unauthenticated.
 		healthResp, err := client.Get(baseURL + "/health")
@@ -432,6 +436,9 @@ func TestCLIServeHardening(t *testing.T) {
 		reg.MustRegister(adapters.NewMockAdapter(1 * time.Millisecond))
 
 		baseURL, client, stop := startTestServe(t, reg, "--auth-token", flagToken, "--allow-origin", "https://ui.local")
+		if _, exists := os.LookupEnv("ACP_SERVE_TOKEN"); exists {
+			t.Error("serve left the overridden ACP_SERVE_TOKEN in the process environment")
+		}
 
 		// Env token is rejected because --auth-token takes precedence.
 		reqOld, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/adapters", nil)

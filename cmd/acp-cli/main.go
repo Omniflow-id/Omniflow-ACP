@@ -587,14 +587,22 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 		fmt.Fprintln(stderr, "error: --auth-token must not be empty or whitespace")
 		return 2
 	}
+	envToken, hasEnvToken := os.LookupEnv("ACP_SERVE_TOKEN")
 	if token == "" {
-		token = strings.TrimSpace(os.Getenv("ACP_SERVE_TOKEN"))
+		token = strings.TrimSpace(envToken)
 	}
 
 	modes, err := server.WithOpenAIChatModes(reg, *openAIMode, openAIOverrides)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	if hasEnvToken {
+		// Adapter subprocesses inherit the CLI environment.
+		if err := os.Unsetenv("ACP_SERVE_TOKEN"); err != nil {
+			fmt.Fprintln(stderr, "error: could not clear ACP_SERVE_TOKEN from the process environment")
+			return 1
+		}
 	}
 	options := []server.Option{
 		server.WithAllowOrigin(*allowOrigin),
