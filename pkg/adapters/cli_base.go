@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +47,7 @@ type CLIAdapterConfig struct {
 type sessionState struct {
 	session   *acp.Session
 	cancel    context.CancelFunc
+	inFlight  bool
 	closed    bool
 	ephemeral bool
 }
@@ -59,6 +59,7 @@ type CLIAdapter struct {
 
 	mu       sync.Mutex
 	sessions map[string]*sessionState
+	closed   closedSessionSet
 }
 
 // NewCLIAdapter constructs a CLI-backed adapter from cfg.
@@ -100,19 +101,50 @@ func (a *CLIAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 	vCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(vCtx, path, a.cfg.VersionArgs...)
+	prog, cmdArgs := resolvePlatformCommand(path, a.cfg.VersionArgs)
+	cmd := exec.CommandContext(vCtx, prog, cmdArgs...)
 	configureProcessGroup(cmd)
-	out, vErr := cmd.CombinedOutput()
-	version := firstNonEmptyLine(string(out))
-	if vErr != nil && version == "" {
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	var stdoutBuf, stderrBuf boundedBuffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	vErr := cmd.Run()
+	if vCtx.Err() != nil {
 		return acp.HealthStatus{
 			Adapter:    a.cfg.Name,
-			Available:  true,
+			Available:  false,
 			BinaryPath: path,
-			Message:    "binary found (version probe returned non-zero)",
+			Message:    fmt.Sprintf("version probe timed out: %v", vCtx.Err()),
+			Error:      acp.NewError(acp.CodeTimeout, "version probe timed out", acp.ErrTimeout),
+		}
+	}
+	if vErr != nil {
+		detail := firstNonEmptyLine(stderrBuf.String())
+		if detail == "" {
+			detail = firstNonEmptyLine(stdoutBuf.String())
+		}
+		msg := fmt.Sprintf("version probe failed: %v", vErr)
+		if detail != "" {
+			msg = fmt.Sprintf("version probe failed (%v): %s", vErr, detail)
+		}
+		return acp.HealthStatus{
+			Adapter:    a.cfg.Name,
+			Available:  false,
+			BinaryPath: path,
+			Message:    msg,
+			Error:      acp.NewError(acp.CodeAdapterUnavailable, msg, acp.ErrAdapterUnavailable),
 		}
 	}
 
+	version := firstNonEmptyLine(stdoutBuf.String())
+	if version == "" {
+		version = firstNonEmptyLine(stderrBuf.String())
+	}
 	return acp.HealthStatus{
 		Adapter:    a.cfg.Name,
 		Available:  true,
@@ -144,6 +176,7 @@ func (a *CLIAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (
 	}
 
 	a.mu.Lock()
+	a.closed.remove(id)
 	a.sessions[id] = &sessionState{session: sess, ephemeral: opts.Ephemeral}
 	a.mu.Unlock()
 
@@ -157,18 +190,33 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 
 	a.mu.Lock()
 	st, ok := a.sessions[session.ID]
-	if ok && st.closed {
-		a.mu.Unlock()
-		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
-	}
 	if !ok {
-		st = &sessionState{session: session}
-		a.sessions[session.ID] = st
+		closed := a.closed.has(session.ID)
+		a.mu.Unlock()
+		if closed {
+			return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
+		return nil, acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", session.ID), acp.ErrSessionNotFound)
 	}
+	if st.inFlight {
+		a.mu.Unlock()
+		return nil, acp.NewError(acp.CodeInvalidRequest, "session already has an active prompt in flight", acp.ErrInvalidRequest)
+	}
+	st.inFlight = true
 	a.mu.Unlock()
+
+	releaseTurn := func() {
+		a.mu.Lock()
+		if cur, exists := a.sessions[session.ID]; exists && cur == st {
+			cur.cancel = nil
+			cur.inFlight = false
+		}
+		a.mu.Unlock()
+	}
 
 	binPath, err := exec.LookPath(a.cfg.Binary)
 	if err != nil {
+		releaseTurn()
 		return nil, acp.NewError(
 			acp.CodeAdapterUnavailable,
 			fmt.Sprintf("binary %q not found in PATH", a.cfg.Binary),
@@ -178,12 +226,14 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 
 	spec, err := a.cfg.BuildCommand(session, req)
 	if err != nil {
+		releaseTurn()
 		return nil, err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	a.mu.Lock()
 	if st.closed {
+		st.inFlight = false
 		a.mu.Unlock()
 		cancel()
 		if spec.Cleanup != nil {
@@ -222,17 +272,19 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
+		releaseTurn()
 		if spec.Cleanup != nil {
 			spec.Cleanup()
 		}
 		return nil, acp.NewError(acp.CodeInternal, "failed to open stdout pipe", err)
 	}
 
-	var stderrBuf bytes.Buffer
+	var stderrBuf boundedBuffer
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		cancel()
+		releaseTurn()
 		if spec.Cleanup != nil {
 			spec.Cleanup()
 		}
@@ -243,24 +295,24 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 
 	go func() {
 		defer close(ch)
-		defer cancel()
+		defer releaseTurn()
 		if spec.Cleanup != nil {
 			defer spec.Cleanup()
 		}
-		defer func() {
-			a.mu.Lock()
-			if cur, exists := a.sessions[session.ID]; exists && cur == st {
-				cur.cancel = nil
-			}
-			a.mu.Unlock()
-		}()
+		defer cancel()
 
-		// Kill the entire process group if the context is cancelled.
+		// Kill the entire process group if the context is cancelled or scanning aborts.
+		var killOnce sync.Once
+		kill := func() {
+			killOnce.Do(func() { killProcessGroup(cmd) })
+		}
 		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
 		go func() {
+			defer close(watchDone)
 			select {
 			case <-runCtx.Done():
-				killProcessGroup(cmd)
+				kill()
 			case <-stopWatch:
 			}
 		}()
@@ -270,6 +322,7 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 		var terminalSent bool
+		var aborted bool
 		for scanner.Scan() {
 			events := a.cfg.ParseLine(session.ID, scanner.Bytes())
 			for _, ev := range events {
@@ -286,14 +339,33 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 					if terminalSent {
 						continue
 					}
-					terminalSent = true
+					if sendTerminalEvent(runCtx, ch, ev) {
+						terminalSent = true
+						continue
+					}
+					aborted = true
+					break
 				}
-				ch <- ev
+				if terminalSent {
+					continue
+				}
+				if !sendEvent(runCtx, ch, ev) {
+					aborted = true
+					break
+				}
+			}
+			if aborted {
+				break
 			}
 		}
 
+		scanErr := scanner.Err()
+		if aborted || scanErr != nil || runCtx.Err() != nil {
+			kill()
+		}
 		waitErr := cmd.Wait()
 		close(stopWatch)
+		<-watchDone
 
 		if terminalSent {
 			return
@@ -305,32 +377,42 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 				msg = "request timed out"
 			}
-			ch <- acp.Event{
+			sendTerminalEvent(runCtx, ch, acp.Event{
 				Type:      acp.EventError,
 				SessionID: session.ID,
 				Timestamp: time.Now().UTC(),
 				Error:     acp.NewError(code, msg, acp.ErrTimeout),
-			}
+			})
+			return
+		}
+
+		if scanErr != nil {
+			sendTerminalEvent(runCtx, ch, acp.Event{
+				Type:      acp.EventError,
+				SessionID: session.ID,
+				Timestamp: time.Now().UTC(),
+				Error:     acp.NewError(acp.CodeInternal, fmt.Sprintf("stdout read error: %v", scanErr), scanErr),
+			})
 			return
 		}
 
 		if waitErr != nil {
 			stderrStr := strings.TrimSpace(stderrBuf.String())
 			acpErr := classifyProcessError(waitErr, stderrStr)
-			ch <- acp.Event{
+			sendTerminalEvent(runCtx, ch, acp.Event{
 				Type:      acp.EventError,
 				SessionID: session.ID,
 				Timestamp: time.Now().UTC(),
 				Error:     acpErr,
-			}
+			})
 			return
 		}
 
-		ch <- acp.Event{
+		sendTerminalEvent(runCtx, ch, acp.Event{
 			Type:      acp.EventSessionCompleted,
 			SessionID: session.ID,
 			Timestamp: time.Now().UTC(),
-		}
+		})
 	}()
 
 	return ch, nil
@@ -339,6 +421,7 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 func (a *CLIAdapter) Cancel(ctx context.Context, sessionID string) error {
 	a.mu.Lock()
 	st, ok := a.sessions[sessionID]
+	closed := !ok && a.closed.has(sessionID)
 	var cancel context.CancelFunc
 	if ok {
 		cancel = st.cancel
@@ -346,6 +429,9 @@ func (a *CLIAdapter) Cancel(ctx context.Context, sessionID string) error {
 	a.mu.Unlock()
 
 	if !ok {
+		if closed {
+			return acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
 		return acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", sessionID), acp.ErrSessionNotFound)
 	}
 	if cancel != nil {
@@ -362,8 +448,9 @@ func (a *CLIAdapter) CloseSession(ctx context.Context, sessionID string) error {
 		st.closed = true
 		cancel = st.cancel
 		st.cancel = nil
-		if st.ephemeral {
-			delete(a.sessions, sessionID)
+		delete(a.sessions, sessionID)
+		if !st.ephemeral {
+			a.closed.add(sessionID)
 		}
 	}
 	a.mu.Unlock()

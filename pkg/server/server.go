@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -16,6 +19,9 @@ import (
 // defaultApprovalTimeout bounds how long a pending interactive approval waits
 // before defaulting to deny, preventing goroutine leaks when a client vanishes.
 const defaultApprovalTimeout = 10 * time.Minute
+
+// maxRequestBodyBytes bounds JSON request payloads across all gateway endpoints.
+const maxRequestBodyBytes int64 = 4 << 20
 
 type managedSession struct {
 	adapter   acp.Adapter
@@ -97,10 +103,13 @@ func (a *sessionApprovals) close() {
 type Server struct {
 	registry     *acp.Registry
 	allowOrigin  string
+	authToken    string
+	crossOrigin  *http.CrossOriginProtection
 	openAIModes  openAIChatModes
 	accessLogger *slog.Logger
 
 	mu       sync.RWMutex
+	closing  bool
 	sessions map[string]managedSession
 	mux      *http.ServeMux
 }
@@ -108,39 +117,52 @@ type Server struct {
 // Option configures a Server.
 type Option func(*Server)
 
-// WithAllowOrigin sets the Access-Control-Allow-Origin header (default "*").
+// WithAllowOrigin sets the Access-Control-Allow-Origin header (disabled by default).
 func WithAllowOrigin(origin string) Option {
 	return func(s *Server) {
-		s.allowOrigin = origin
+		s.allowOrigin = strings.TrimSpace(origin)
+	}
+}
+
+// WithAuthToken requires "Authorization: Bearer <token>" on all /v1/* routes.
+// An empty token disables authentication.
+func WithAuthToken(token string) Option {
+	return func(s *Server) {
+		s.authToken = strings.TrimSpace(token)
 	}
 }
 
 // New constructs a new HTTP + SSE gateway over reg.
 func New(reg *acp.Registry, opts ...Option) *Server {
 	s := &Server{
-		registry:    reg,
-		allowOrigin: "*",
-		sessions:    make(map[string]managedSession),
-		mux:         http.NewServeMux(),
+		registry: reg,
+		sessions: make(map[string]managedSession),
+		mux:      http.NewServeMux(),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.allowOrigin != "*" {
+		s.crossOrigin = http.NewCrossOriginProtection()
+		if s.allowOrigin != "" {
+			_ = s.crossOrigin.AddTrustedOrigin(s.allowOrigin)
+		}
+	}
 
 	s.mux.HandleFunc("GET /health", s.handleHealth)
-	s.mux.HandleFunc("GET /v1/adapters", s.handleAdapters)
-	s.mux.HandleFunc("GET /v1/doctor", s.handleDoctor)
-	s.mux.HandleFunc("GET /v1/models", s.handleOpenAIModels)
-	s.mux.HandleFunc("POST /v1/chat/completions", s.handleOpenAIChat)
-	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
-	s.mux.HandleFunc("POST /v1/sessions/{id}/prompt", s.handlePrompt)
-	s.mux.HandleFunc("POST /v1/sessions/{id}/approvals/{callId}", s.handleApproval)
-	s.mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.handleCancel)
-	s.mux.HandleFunc("DELETE /v1/sessions/{id}", s.handleCloseSession)
+	s.mux.HandleFunc("GET /v1/adapters", s.withACPAuth(s.handleAdapters))
+	s.mux.HandleFunc("GET /v1/doctor", s.withACPAuth(s.handleDoctor))
+	s.mux.HandleFunc("GET /v1/models", s.withOpenAIAuth(s.handleOpenAIModels))
+	s.mux.HandleFunc("POST /v1/chat/completions", s.withOpenAIAuth(s.handleOpenAIChat))
+	s.mux.HandleFunc("POST /v1/sessions", s.withACPAuth(s.handleCreateSession))
+	s.mux.HandleFunc("POST /v1/sessions/{id}/prompt", s.withACPAuth(s.handlePrompt))
+	s.mux.HandleFunc("POST /v1/sessions/{id}/approvals/{callId}", s.withACPAuth(s.handleApproval))
+	s.mux.HandleFunc("POST /v1/sessions/{id}/cancel", s.withACPAuth(s.handleCancel))
+	s.mux.HandleFunc("DELETE /v1/sessions/{id}", s.withACPAuth(s.handleCloseSession))
 	return s
 }
 
-// ServeHTTP implements http.Handler with CORS headers for local sidecar clients.
+// ServeHTTP implements http.Handler with optional CORS headers and access logging.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.accessLogger != nil {
 		s.serveWithAccessLog(w, r)
@@ -154,17 +176,84 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", s.allowOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if s.allowOrigin != "*" {
+			w.Header().Add("Vary", "Origin")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
+	if s.crossOrigin != nil {
+		if err := s.crossOrigin.Check(r); err != nil {
+			writeCrossOriginError(w, r, err)
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
 
-// CloseAll closes all active managed sessions cleanly (call on shutdown).
+func writeCrossOriginError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.URL.Path == "/v1/models" || r.URL.Path == "/v1/chat/completions" {
+		writeOpenAIRequestError(w, http.StatusForbidden, "cross_origin_forbidden", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"error": acp.NewError(acp.CodeInvalidRequest, err.Error(), acp.ErrInvalidRequest),
+	})
+}
+
+func (s *Server) authorize(r *http.Request) bool {
+	if s.authToken == "" {
+		return true
+	}
+	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.authToken)) == 1
+}
+
+func (s *Server) withACPAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorize(r) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeACPError(w, acp.NewError(acp.CodeAuthFailed, "missing or invalid bearer token", acp.ErrAuthFailed))
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) withOpenAIAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorize(r) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, openAIErrorResponse{
+				Error: openAIError{
+					Message: "missing or invalid bearer token",
+					Type:    "authentication_error",
+					Code:    "invalid_api_key",
+				},
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) isClosing() bool {
+	s.mu.RLock()
+	closing := s.closing
+	s.mu.RUnlock()
+	return closing
+}
+
+// CloseAll marks the server as closing and closes all active managed sessions
+// cleanly (call on shutdown).
 func (s *Server) CloseAll(ctx context.Context) {
 	s.mu.Lock()
+	s.closing = true
 	all := make([]managedSession, 0, len(s.sessions))
 	for id, ms := range s.sessions {
 		all = append(all, ms)
@@ -213,9 +302,13 @@ type createSessionRequest struct {
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	if s.isClosing() {
+		writeServerClosingError(w)
+		return
+	}
 	var body createSessionRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "invalid JSON body", acp.ErrInvalidRequest))
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	ad, err := s.registry.Get(body.Adapter)
@@ -230,6 +323,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Env:        body.Env,
 		Metadata:   body.Metadata,
 		MCPServers: body.MCPServers,
+		Ephemeral:  true,
 	})
 	if err != nil {
 		writeACPError(w, err)
@@ -237,8 +331,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		_ = ad.CloseSession(closeCtx, sess.ID)
+		writeServerClosingError(w)
+		return
+	}
+	prev, hadPrev := s.sessions[sess.ID]
 	s.sessions[sess.ID] = managedSession{adapter: ad, session: sess, approvals: newSessionApprovals()}
 	s.mu.Unlock()
+
+	if hadPrev {
+		if prev.approvals != nil {
+			prev.approvals.close()
+		}
+		if prev.adapter != nil && prev.adapter.Name() != ad.Name() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			_ = prev.adapter.CloseSession(closeCtx, prev.session.ID)
+		}
+	}
 
 	writeJSON(w, http.StatusCreated, sess)
 }
@@ -261,21 +375,32 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body promptRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "invalid JSON body", acp.ErrInvalidRequest))
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	req := body.Request
 
+	promptCtx, cancelPrompt := context.WithCancel(r.Context())
+	defer cancelPrompt()
+
 	if body.InteractiveApproval && req.PermissionMode != acp.PermissionModeAuto {
-		req.ApprovalHandler = s.newApprovalHandler(ms.approvals, r.Context())
+		req.ApprovalHandler = s.newApprovalHandler(ms.approvals, promptCtx)
 	}
 
-	ch, err := ms.adapter.SendPrompt(r.Context(), ms.session, req)
+	ch, err := ms.adapter.SendPrompt(promptCtx, ms.session, req)
 	if err != nil {
 		writeACPError(w, err)
 		return
 	}
+	defer func() {
+		cancelPrompt()
+		// Drain briefly after canceling so adapters doing blocking sends on
+		// shutdown can finish and close ch without leaking goroutines.
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer drainCancel()
+		drainEvents(drainCtx, ch)
+	}()
 
 	if r.URL.Query().Get("stream") == "false" {
 		var (
@@ -284,15 +409,24 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 			usage    *acp.Usage
 			finalErr *acp.Error
 		)
-		for ev := range ch {
-			events = append(events, ev)
-			switch ev.Type {
-			case acp.EventMessageDelta:
-				textBuf.WriteString(ev.Text)
-			case acp.EventSessionCompleted:
-				usage = ev.Usage
-			case acp.EventError:
-				finalErr = ev.Error
+	collect:
+		for {
+			select {
+			case <-promptCtx.Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					break collect
+				}
+				events = append(events, ev)
+				switch ev.Type {
+				case acp.EventMessageDelta:
+					textBuf.WriteString(ev.Text)
+				case acp.EventSessionCompleted:
+					usage = ev.Usage
+				case acp.EventError:
+					finalErr = ev.Error
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -308,16 +442,28 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	flusher, _ := w.(http.Flusher)
 
-	for ev := range ch {
-		b, err := json.Marshal(ev)
-		if err != nil {
-			continue
+	for {
+		if promptCtx.Err() != nil {
+			return
 		}
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
-		if flusher != nil {
-			flusher.Flush()
+		select {
+		case <-promptCtx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			b, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b); err != nil {
+				return
+			}
+			if err := flushStream(w); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -329,7 +475,7 @@ func (s *Server) newApprovalHandler(approvals *sessionApprovals, reqCtx context.
 	return func(ctx context.Context, tool acp.ToolCallPayload) acp.ApprovalDecision {
 		callID := strings.TrimSpace(tool.ID)
 		if callID == "" {
-			callID = acp.NewSessionID("call")
+			return acp.ApprovalDeny
 		}
 
 		ch := make(chan acp.ApprovalDecision, 1)
@@ -373,8 +519,8 @@ func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body approvalRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "invalid JSON body", acp.ErrInvalidRequest))
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -448,6 +594,58 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = ms.adapter.CloseSession(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		if err == nil {
+			return errors.New("expected a single JSON object")
+		}
+		return err
+	}
+	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": acp.NewError(acp.CodeInvalidRequest, "request body too large", acp.ErrInvalidRequest),
+		})
+		return
+	}
+	writeACPError(w, acp.NewError(acp.CodeInvalidRequest, "invalid JSON body", acp.ErrInvalidRequest))
+}
+
+func writeServerClosingError(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": acp.NewError(acp.CodeAdapterUnavailable, "server is shutting down", acp.ErrAdapterUnavailable),
+	})
+}
+
+func drainEvents(ctx context.Context, events <-chan acp.Event) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-events:
+			if !ok {
+				return
+			}
+		}
+	}
+}
+
+func flushStream(w http.ResponseWriter) error {
+	err := http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) error {

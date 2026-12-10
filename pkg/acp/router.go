@@ -85,7 +85,9 @@ func (r *FallbackRouter) Execute(ctx context.Context, opts SessionOptions, req R
 			continue
 		}
 
-		sess, err := ad.InitSession(ctx, opts)
+		attemptOpts := opts
+		attemptOpts.Ephemeral = true
+		sess, err := ad.InitSession(ctx, attemptOpts)
 		if err != nil {
 			lastErr = err
 			attempts = append(attempts, FallbackAttempt{AdapterName: name, Error: ErrorFromErr(err)})

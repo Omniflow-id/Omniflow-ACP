@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -81,7 +82,7 @@ Usage:
   acp-cli adapters [--json]
   acp-cli models --adapter <name> [--json]
   acp-cli compare --adapters a,b,c [flags] "<prompt>"
-  acp-cli serve [--addr 127.0.0.1:8787] [--allow-origin "*"]
+  acp-cli serve [--addr 127.0.0.1:8787] [--allow-origin <origin>] [--auth-token <token>]
   acp-cli mcp-serve [--name <server-name>] [--version <version>]
   acp-cli run --adapter <name> [flags] "<prompt>"
   acp-cli inspect --adapter <name> [flags] "<prompt>"
@@ -96,7 +97,12 @@ Flags for run / inspect:
   --timeout <duration>  Request timeout (e.g. 30s, 2m)
   --yolo                Enable non-interactive auto-approve (PermissionModeAuto)
   --plan                Enable read-only/plan permission mode (PermissionModePlan)
-  --json                Emit NDJSON events on stdout (always enabled for inspect)`)
+  --json                Emit NDJSON events on stdout (always enabled for inspect)
+
+Flags for serve:
+  --addr <host:port>      Listen address (default 127.0.0.1:8787)
+  --allow-origin <origin> CORS Access-Control-Allow-Origin header (disabled by default)
+  --auth-token <token>    Require Bearer auth on /v1/* (prefer ACP_SERVE_TOKEN env var to avoid exposing the secret in ps)`)
 }
 
 func cmdAdapters(args []string, reg *acp.Registry, stdout, stderr io.Writer) int {
@@ -557,7 +563,8 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
-	allowOrigin := fs.String("allow-origin", "*", "CORS Access-Control-Allow-Origin header")
+	allowOrigin := fs.String("allow-origin", "", "CORS Access-Control-Allow-Origin header (disabled by default)")
+	authToken := fs.String("auth-token", "", "require Authorization: Bearer <token> on /v1/* routes (prefer ACP_SERVE_TOKEN env var to avoid exposing the secret in ps)")
 	accessLog := fs.Bool("access-log", false, "write one JSON access log entry per request to stderr")
 	openAIMode := fs.String("openai-mode", "agent", "default Chat Completions mode: agent, temporary, or chat")
 	var openAIOverrides []string
@@ -569,40 +576,90 @@ func cmdServe(ctx context.Context, args []string, reg *acp.Registry, stdout, std
 		return 2
 	}
 
+	var authTokenSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "auth-token" {
+			authTokenSet = true
+		}
+	})
+	token := strings.TrimSpace(*authToken)
+	if authTokenSet && token == "" {
+		fmt.Fprintln(stderr, "error: --auth-token must not be empty or whitespace")
+		return 2
+	}
+	envToken, hasEnvToken := os.LookupEnv("ACP_SERVE_TOKEN")
+	if token == "" {
+		token = strings.TrimSpace(envToken)
+	}
+
 	modes, err := server.WithOpenAIChatModes(reg, *openAIMode, openAIOverrides)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	options := []server.Option{server.WithAllowOrigin(*allowOrigin), modes}
+	if hasEnvToken {
+		// Adapter subprocesses inherit the CLI environment.
+		if err := os.Unsetenv("ACP_SERVE_TOKEN"); err != nil {
+			fmt.Fprintln(stderr, "error: could not clear ACP_SERVE_TOKEN from the process environment")
+			return 1
+		}
+	}
+	options := []server.Option{
+		server.WithAllowOrigin(*allowOrigin),
+		server.WithAuthToken(token),
+		modes,
+	}
 	if *accessLog {
 		options = append(options, server.WithAccessLogger(slog.New(slog.NewJSONHandler(stderr, nil))))
 	}
 	gateway := server.New(reg, options...)
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(stderr, "serve error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = ln.Close() }()
+
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
 	httpSrv := &http.Server{
-		Addr:              *addr,
+		Addr:              ln.Addr().String(),
 		Handler:           gateway,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return serveCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		<-ctx.Done()
+		<-serveCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		gateway.CloseAll(shutdownCtx)
-		_ = httpSrv.Shutdown(shutdownCtx)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+				_ = httpSrv.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			gateway.CloseAll(shutdownCtx)
+		}()
+		wg.Wait()
 	}()
 
-	fmt.Fprintf(stdout, "Omniflow-ACP HTTP+SSE server listening on http://%s\n", *addr)
-	if err := httpSrv.ListenAndServe(); err == http.ErrServerClosed {
+	fmt.Fprintf(stdout, "Omniflow-ACP HTTP+SSE server listening on http://%s\n", ln.Addr().String())
+	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		cancelServe()
 		<-shutdownDone
-	} else if err != nil {
 		fmt.Fprintf(stderr, "serve error: %v\n", err)
 		return 1
 	}
+	<-shutdownDone
 	return 0
 }
 
