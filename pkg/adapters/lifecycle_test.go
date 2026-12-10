@@ -193,6 +193,72 @@ func TestSessionCloseFreesMapAndPreservesClosedSemantics(t *testing.T) {
 	})
 }
 
+func TestSendPromptRejectsEvictedSession(t *testing.T) {
+	adapters := []acp.Adapter{
+		NewMockAdapter(time.Millisecond),
+		NewCLIAdapter(CLIAdapterConfig{Name: "test-cli", Binary: "missing-acp-test-binary"}),
+		NewOpenAICompatAdapter(WithHTTPBaseURL("http://127.0.0.1:0"), WithHTTPAPIKey("test-key")),
+	}
+	for _, adapter := range adapters {
+		t.Run(adapter.Name(), func(t *testing.T) {
+			ctx := t.Context()
+			retire := func() *acp.Session {
+				t.Helper()
+				session, err := adapter.InitSession(ctx, acp.SessionOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := adapter.CloseSession(ctx, session.ID); err != nil {
+					t.Fatal(err)
+				}
+				return session
+			}
+			stale := retire()
+			for i := 0; i < maxClosedSessionIDs; i++ {
+				retire()
+			}
+			if _, err := adapter.SendPrompt(ctx, stale, acp.Request{Prompt: "hello"}); !errors.Is(err, acp.ErrSessionNotFound) {
+				t.Fatalf("SendPrompt on evicted session = %v, want ErrSessionNotFound", err)
+			}
+		})
+	}
+}
+
+func TestACPStdioResumeReapsPreviousProcess(t *testing.T) {
+	t.Setenv("GO_WANT_ACP_SERVER", "1")
+	adapter := NewGenericACPAdapter("fake-acp", os.Args[0], "-test.run=TestHelperACPServer")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	session, err := adapter.InitSession(ctx, acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adapter.CloseSession(context.Background(), session.ID) })
+	oldProcess := adapter.sessions[session.ID].proc
+	t.Cleanup(oldProcess.close)
+
+	resumed, err := adapter.InitSession(ctx, acp.SessionOptions{SessionID: session.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldProcess.cmd.ProcessState == nil {
+		t.Fatal("previous ACP process was not reaped on resume")
+	}
+	events, err := adapter.SendPrompt(ctx, resumed, acp.Request{Prompt: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for event := range events {
+		switch event.Type {
+		case acp.EventError:
+			t.Fatalf("resumed session failed: %v", event.Error)
+		case acp.EventSessionCompleted:
+			return
+		}
+	}
+	t.Fatal("resumed session did not complete")
+}
+
 func TestTerminalEventDeliveredWhenContextAlreadyCanceled(t *testing.T) {
 	// Verify conforming callers draining ch ALWAYS receive the single terminal
 	// event even when the context is already canceled before delivery.

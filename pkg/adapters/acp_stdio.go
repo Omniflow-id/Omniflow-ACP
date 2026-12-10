@@ -282,6 +282,7 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 	}
 
 	a.mu.Lock()
+	previous := a.sessions[sessionID]
 	a.closed.remove(sessionID)
 	a.sessions[sessionID] = &acpStdioSession{
 		session:   sess,
@@ -293,6 +294,13 @@ func (a *ACPStdioAdapter) InitSession(ctx context.Context, opts acp.SessionOptio
 		cfgValues: cfgValues,
 	}
 	a.mu.Unlock()
+
+	if previous != nil {
+		if previous.cancel != nil {
+			previous.cancel()
+		}
+		previous.proc.close()
+	}
 
 	return sess, nil
 }
@@ -573,7 +581,6 @@ type acpProcess struct {
 	loading   bool
 	usage     *acp.Usage
 
-	reqWG      sync.WaitGroup
 	closedOnce sync.Once
 	readDone   chan struct{}
 	cleanup    func()
@@ -829,11 +836,7 @@ func (p *acpProcess) readLoop(stdout io.Reader) {
 			req := p.req
 			sessionID := p.sessionID
 			p.turnMu.RUnlock()
-			p.reqWG.Add(1)
-			go func(m rpcMessage, raw []byte, tCtx context.Context, r acp.Request, sID string) {
-				defer p.reqWG.Done()
-				p.handleServerRequest(m, raw, tCtx, r, sID)
-			}(msg, rawCopy, turnCtx, req, sessionID)
+			go p.handleServerRequest(msg, rawCopy, turnCtx, req, sessionID)
 			continue
 		}
 
@@ -1097,7 +1100,6 @@ func (p *acpProcess) close() {
 		_ = p.stdin.Close()
 		_ = p.cmd.Wait()
 		<-p.readDone
-		p.reqWG.Wait()
 	})
 }
 

@@ -25,7 +25,6 @@ type mockSession struct {
 	session   *acp.Session
 	cancel    context.CancelFunc
 	inFlight  bool
-	closed    bool
 	ephemeral bool
 }
 
@@ -98,22 +97,18 @@ func (m *MockAdapter) SendPrompt(ctx context.Context, session *acp.Session, req 
 	}
 
 	m.mu.Lock()
-	if m.closed.has(session.ID) {
-		m.mu.Unlock()
-		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
-	}
 	st, ok := m.sessions[session.ID]
-	if ok && st.closed {
+	if !ok {
+		closed := m.closed.has(session.ID)
 		m.mu.Unlock()
-		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		if closed {
+			return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
+		return nil, acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", session.ID), acp.ErrSessionNotFound)
 	}
-	if ok && st.inFlight {
+	if st.inFlight {
 		m.mu.Unlock()
 		return nil, acp.NewError(acp.CodeInvalidRequest, "session already has an active prompt in flight", acp.ErrInvalidRequest)
-	}
-	if !ok {
-		st = &mockSession{session: session}
-		m.sessions[session.ID] = st
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	st.cancel = cancel
@@ -271,7 +266,6 @@ func (m *MockAdapter) CloseSession(ctx context.Context, sessionID string) error 
 	st, ok := m.sessions[sessionID]
 	var cancel context.CancelFunc
 	if ok {
-		st.closed = true
 		cancel = st.cancel
 		st.cancel = nil
 		delete(m.sessions, sessionID)

@@ -189,22 +189,18 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 	}
 
 	a.mu.Lock()
-	if a.closed.has(session.ID) {
-		a.mu.Unlock()
-		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
-	}
 	st, ok := a.sessions[session.ID]
-	if ok && st.closed {
+	if !ok {
+		closed := a.closed.has(session.ID)
 		a.mu.Unlock()
-		return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		if closed {
+			return nil, acp.NewError(acp.CodeSessionClosed, "session is already closed", acp.ErrSessionClosed)
+		}
+		return nil, acp.NewError(acp.CodeSessionNotFound, fmt.Sprintf("session %q not found", session.ID), acp.ErrSessionNotFound)
 	}
-	if ok && st.inFlight {
+	if st.inFlight {
 		a.mu.Unlock()
 		return nil, acp.NewError(acp.CodeInvalidRequest, "session already has an active prompt in flight", acp.ErrInvalidRequest)
-	}
-	if !ok {
-		st = &sessionState{session: session}
-		a.sessions[session.ID] = st
 	}
 	st.inFlight = true
 	a.mu.Unlock()

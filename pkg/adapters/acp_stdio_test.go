@@ -579,6 +579,39 @@ func TestACPStdioCloseSessionWhileApprovalPending(t *testing.T) {
 	}
 }
 
+func TestACPStdioApprovalHandlerCanCloseItsSession(t *testing.T) {
+	adapter := newHelperACPAdapter(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	session, err := adapter.InitSession(ctx, acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adapter.CloseSession(context.Background(), session.ID) })
+
+	closed := make(chan error, 1)
+	events, err := adapter.SendPrompt(ctx, session, acp.Request{
+		Prompt: "need-permission",
+		ApprovalHandler: func(ctx context.Context, _ acp.ToolCallPayload) acp.ApprovalDecision {
+			closed <- adapter.CloseSession(ctx, session.ID)
+			return acp.ApprovalDeny
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("CloseSession from ApprovalHandler: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("CloseSession hung inside ApprovalHandler")
+	}
+	for range events {
+	}
+}
+
 func TestACPStdioPermissionOptionSelection(t *testing.T) {
 	runCase := func(t *testing.T, prompt string, mode acp.PermissionMode, handler acp.ApprovalHandler) string {
 		t.Helper()
