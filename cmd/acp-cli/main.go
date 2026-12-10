@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +24,9 @@ import (
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/mcpserver"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/server"
 )
+
+// The GitHub release build sets releaseVersion to the tag.
+var releaseVersion string
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -64,6 +68,10 @@ func runCLI(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		return cmdRun(ctx, subArgs, reg, stdout, stderr, logger, false)
 	case "inspect":
 		return cmdRun(ctx, subArgs, reg, stdout, stderr, logger, true)
+	case "--version":
+		info, _ := debug.ReadBuildInfo()
+		fmt.Fprintln(stdout, cliVersion(releaseVersion, info))
+		return 0
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -72,6 +80,17 @@ func runCLI(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		printUsage(stderr)
 		return 2
 	}
+}
+
+func cliVersion(tag string, info *debug.BuildInfo) string {
+	if tag != "" {
+		return tag
+	}
+	// Go can infer a Git version for local builds. Module installs include a checksum.
+	if info != nil && info.Main.Sum != "" && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "dev"
 }
 
 func printUsage(w io.Writer) {

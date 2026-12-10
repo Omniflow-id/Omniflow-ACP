@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,35 @@ import (
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/acp"
 	"github.com/Omniflow-id/Omniflow-ACP/pkg/adapters"
 )
+
+func TestCLIVersion(t *testing.T) {
+	previous := releaseVersion
+	t.Cleanup(func() { releaseVersion = previous })
+	releaseVersion = "v0.2.2"
+
+	var out, stderr bytes.Buffer
+	code := runCLI(t.Context(), []string{"--version"}, acp.NewRegistry(), &out, &stderr)
+	if code != 0 || out.String() != "v0.2.2\n" || stderr.Len() != 0 {
+		t.Fatalf("--version returned exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+	}
+}
+
+func TestCLIVersionFromBuildInfo(t *testing.T) {
+	info := &debug.BuildInfo{Main: debug.Module{Version: "v0.2.2", Sum: "h1:fixture"}}
+	if got := cliVersion("", info); got != "v0.2.2" {
+		t.Errorf("tagged module version = %q, want v0.2.2", got)
+	}
+	if got := cliVersion("v0.3.0", info); got != "v0.3.0" {
+		t.Errorf("stamped release version = %q, want v0.3.0", got)
+	}
+	info.Main = debug.Module{Version: "v0.2.1+dirty"}
+	if got := cliVersion("", info); got != "dev" {
+		t.Errorf("unversioned local build = %q, want dev", got)
+	}
+	if got := cliVersion("", nil); got != "dev" {
+		t.Errorf("missing build information = %q, want dev", got)
+	}
+}
 
 func TestCLIAdaptersAndDoctorJSON(t *testing.T) {
 	reg := adapters.DefaultRegistry()
