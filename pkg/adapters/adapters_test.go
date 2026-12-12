@@ -552,3 +552,28 @@ func TestMockConcurrentSendPromptGuardAndTerminalDelivery(t *testing.T) {
 	for range ch2 {
 	}
 }
+
+// agy's -p takes the prompt as its value, so a bare -p followed by another
+// flag makes agy treat that flag as the prompt and exit with status 2.
+func TestAgyPassesPromptAsPrintValue(t *testing.T) {
+	stub := writeStubBinary(t, `printf 'ARGS:'; for a in "$@"; do printf '[%s]' "$a"; done; echo`)
+	ad := adapters.NewAgyAdapter(adapters.WithBinary(stub))
+	sess, err := ad.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "-- reply pong"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for ev := range ch {
+		if ev.Type == acp.EventMessageDelta {
+			output.WriteString(ev.Text)
+		}
+	}
+	got := output.String()
+	if !strings.Contains(got, "[--print=-- reply pong]") || strings.Contains(got, "[-p]") {
+		t.Fatalf("agy args = %q, want prompt passed as --print=<prompt>", got)
+	}
+}

@@ -260,3 +260,21 @@ func TestHTTPCompatConcurrentGuardAndAbandonedConsumer(t *testing.T) {
 		_ = ch
 	})
 }
+
+// A missing API key means the adapter is not configured on this server, so
+// the gateway must answer 503 like any other unavailable adapter, not 502.
+func TestHTTPCompatMissingKeyIsUnavailable(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	ad := adapters.NewOpenAICompatAdapter()
+	if got := ad.Doctor(context.Background()).Error; acp.ErrorFromErr(got).Code != acp.CodeAdapterUnavailable {
+		t.Fatalf("Doctor error = %v, want %s", got, acp.CodeAdapterUnavailable)
+	}
+	sess, err := ad.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "hi"})
+	if code := acp.ErrorFromErr(err).Code; code != acp.CodeAdapterUnavailable {
+		t.Fatalf("SendPrompt error code = %q (%v), want %s", code, err, acp.CodeAdapterUnavailable)
+	}
+}
