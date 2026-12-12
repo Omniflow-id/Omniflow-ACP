@@ -32,6 +32,10 @@ type chatTestAdapter struct {
 
 func (a *chatTestAdapter) Name() string { return a.name }
 
+func (a *chatTestAdapter) Doctor(context.Context) acp.HealthStatus {
+	return acp.HealthStatus{Adapter: a.name, Available: true}
+}
+
 func (a *chatTestAdapter) Capabilities() acp.Capabilities {
 	return acp.Capabilities{SupportsStreaming: true}
 }
