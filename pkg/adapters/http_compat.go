@@ -190,7 +190,7 @@ func (a *HTTPCompatAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 			Adapter:   a.cfg.Name,
 			Available: false,
 			Message:   fmt.Sprintf("%s not set (endpoint: %s)", a.cfg.APIKeyEnv, baseURL),
-			Error:     acp.NewError(acp.CodeAuthFailed, fmt.Sprintf("%s is not configured", a.cfg.APIKeyEnv), acp.ErrAuthFailed),
+			Error:     acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("%s is not configured", a.cfg.APIKeyEnv), acp.ErrAdapterUnavailable),
 		}
 	}
 	return acp.HealthStatus{
@@ -277,7 +277,7 @@ func (a *HTTPCompatAdapter) SendPrompt(ctx context.Context, session *acp.Session
 	if apiKey == "" {
 		cancel()
 		releaseTurn()
-		return nil, acp.NewError(acp.CodeAuthFailed, fmt.Sprintf("%s is required", a.cfg.APIKeyEnv), acp.ErrAuthFailed)
+		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("%s is required", a.cfg.APIKeyEnv), acp.ErrAdapterUnavailable)
 	}
 	model := resolveModel(session, req)
 	if model == "" {
