@@ -32,8 +32,12 @@ type openAIModelDetails struct {
 func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	includeDetails := r.URL.Query().Get("details") == "true"
 	adapters := s.registry.List()
+	available := s.availableModels(r.Context())
 	models := make([]openAIModel, 0, len(adapters))
 	for _, adapter := range adapters {
+		if !available[adapter.Name] {
+			continue
+		}
 		model := openAIModel{ID: adapter.Name, Object: "model", OwnedBy: "omniflow-acp"}
 		if includeDetails {
 			modes := []string{openAIModeAgent, openAIModeTemporary}

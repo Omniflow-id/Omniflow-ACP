@@ -124,7 +124,9 @@ for chunk in client.chat.completions.create(
         print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-`GET /v1/models` lists registered adapters. Add `?details=true` to include an
+`GET /v1/models` lists the registered adapters that are ready on this server,
+as `acp-cli doctor` reports them; the check is cached for 30 seconds, so a
+newly installed or logged-in agent appears shortly after. Add `?details=true` to include an
 `omniflow` object on each model with its `transport`, configured `mode`,
 `supported_modes`, and whether the adapter supports `streaming`.
 Use `acp-cli doctor --available-only`

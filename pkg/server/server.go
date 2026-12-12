@@ -107,6 +107,7 @@ type Server struct {
 	crossOrigin  *http.CrossOriginProtection
 	openAIModes  openAIChatModes
 	accessLogger *slog.Logger
+	models       modelAvailability
 
 	mu       sync.RWMutex
 	closing  bool
