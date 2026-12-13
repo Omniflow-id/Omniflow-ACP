@@ -577,3 +577,58 @@ func TestAgyPassesPromptAsPrintValue(t *testing.T) {
 		t.Fatalf("agy args = %q, want prompt passed as --print=<prompt>", got)
 	}
 }
+
+// omp and pi install fine without a login, then fail every prompt with
+// "No models available"; doctor must report that instead of "ready".
+func TestDoctorReportsAgentsWithoutModels(t *testing.T) {
+	newAdapters := map[string]func(string) acp.Adapter{
+		"omp": func(stub string) acp.Adapter { return adapters.NewOmpAdapter(adapters.WithBinary(stub)) },
+		"pi":  func(stub string) acp.Adapter { return adapters.NewPiAdapter(adapters.WithBinary(stub)) },
+	}
+	cases := []struct {
+		name, listing string
+		wantReady     bool
+	}{
+		{"no login", `echo "No models available. Use /login to log into a provider." >&2`, false},
+		{"logged in", `echo "anthropic/claude-sonnet"`, true},
+		{"probe fails", `exit 1`, true},
+	}
+	for name, newAdapter := range newAdapters {
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				stub := writeStubBinary(t, `if [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi
+`+tc.listing)
+				status := newAdapter(stub).Doctor(context.Background())
+				if status.Available != tc.wantReady || status.Version != "1.0.0" {
+					t.Fatalf("Doctor = %+v, want available=%v version 1.0.0", status, tc.wantReady)
+				}
+				if !tc.wantReady && (acp.ErrorFromErr(status.Error).Code != acp.CodeAdapterUnavailable ||
+					!strings.Contains(status.Message, "login")) {
+					t.Fatalf("Doctor = %+v, want adapter_unavailable with a login hint", status)
+				}
+			})
+		}
+	}
+}
+
+func TestPromptWithoutModelsIsUnavailable(t *testing.T) {
+	stub := writeStubBinary(t, `echo "No models available. Use /login to log into a provider." >&2; exit 1`)
+	ad := adapters.NewPiAdapter(adapters.WithBinary(stub))
+	sess, err := ad.InitSession(context.Background(), acp.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code acp.ErrorCode
+	for ev := range ch {
+		if ev.Type == acp.EventError {
+			code = ev.Error.Code
+		}
+	}
+	if code != acp.CodeAdapterUnavailable {
+		t.Fatalf("error code = %q, want %s", code, acp.CodeAdapterUnavailable)
+	}
+}

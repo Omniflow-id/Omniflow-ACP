@@ -42,7 +42,20 @@ type CLIAdapterConfig struct {
 	Capabilities acp.Capabilities
 	BuildCommand func(session *acp.Session, req acp.Request) (CommandSpec, error)
 	ParseLine    func(sessionID string, line []byte) []acp.Event
+	// ReadyProbe, when set, lets doctor tell an installed agent that has no
+	// usable model or login from one that can answer prompts.
+	ReadyProbe *ReadyProbe
 }
+
+// ReadyProbe runs a cheap command that sends no prompt, such as listing
+// models, and treats output containing any NotReady marker as not ready.
+type ReadyProbe struct {
+	Args     []string
+	NotReady []string
+	Hint     string
+}
+
+const readyProbeTimeout = 10 * time.Second
 
 type sessionState struct {
 	session   *acp.Session
@@ -98,35 +111,20 @@ func (a *CLIAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 		}
 	}
 
-	vCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	prog, cmdArgs := resolvePlatformCommand(path, a.cfg.VersionArgs)
-	cmd := exec.CommandContext(vCtx, prog, cmdArgs...)
-	configureProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		killProcessGroup(cmd)
-		return nil
-	}
-	cmd.WaitDelay = 500 * time.Millisecond
-
-	var stdoutBuf, stderrBuf boundedBuffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
-	vErr := cmd.Run()
-	if vCtx.Err() != nil {
+	stdoutBuf, stderrBuf, timedOut, vErr := runProbe(ctx, path, a.cfg.VersionArgs, 3*time.Second)
+	if timedOut {
 		return acp.HealthStatus{
 			Adapter:    a.cfg.Name,
 			Available:  false,
 			BinaryPath: path,
-			Message:    fmt.Sprintf("version probe timed out: %v", vCtx.Err()),
+			Message:    "version probe timed out",
 			Error:      acp.NewError(acp.CodeTimeout, "version probe timed out", acp.ErrTimeout),
 		}
 	}
 	if vErr != nil {
-		detail := firstNonEmptyLine(stderrBuf.String())
+		detail := firstNonEmptyLine(stderrBuf)
 		if detail == "" {
-			detail = firstNonEmptyLine(stdoutBuf.String())
+			detail = firstNonEmptyLine(stdoutBuf)
 		}
 		msg := fmt.Sprintf("version probe failed: %v", vErr)
 		if detail != "" {
@@ -141,9 +139,19 @@ func (a *CLIAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 		}
 	}
 
-	version := firstNonEmptyLine(stdoutBuf.String())
+	version := firstNonEmptyLine(stdoutBuf)
 	if version == "" {
-		version = firstNonEmptyLine(stderrBuf.String())
+		version = firstNonEmptyLine(stderrBuf)
+	}
+	if reason := a.notReady(ctx, path); reason != "" {
+		return acp.HealthStatus{
+			Adapter:    a.cfg.Name,
+			Available:  false,
+			BinaryPath: path,
+			Version:    version,
+			Message:    reason,
+			Error:      acp.NewError(acp.CodeAdapterUnavailable, reason, acp.ErrAdapterUnavailable),
+		}
 	}
 	return acp.HealthStatus{
 		Adapter:    a.cfg.Name,
@@ -152,6 +160,58 @@ func (a *CLIAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 		Version:    version,
 		Message:    "ready",
 	}
+}
+
+// notReady returns why the agent cannot serve prompts, or "" when it can or
+// when the probe itself fails: a flaky probe must not hide a working agent.
+func (a *CLIAdapter) notReady(ctx context.Context, path string) string {
+	probe := a.cfg.ReadyProbe
+	if probe == nil {
+		return ""
+	}
+	stdout, stderr, timedOut, err := runProbe(ctx, path, probe.Args, readyProbeTimeout)
+	if timedOut || (err != nil && ctx.Err() != nil) {
+		return ""
+	}
+	marker := a.notReadyMarker(stdout + "\n" + stderr)
+	if marker != "" && probe.Hint != "" {
+		return marker + ": " + probe.Hint
+	}
+	return marker
+}
+
+// notReadyMarker returns the first ReadyProbe marker found in output, so a
+// prompt that fails for lack of a model answers like an unavailable adapter.
+func (a *CLIAdapter) notReadyMarker(output string) string {
+	if a.cfg.ReadyProbe == nil {
+		return ""
+	}
+	for _, marker := range a.cfg.ReadyProbe.NotReady {
+		if strings.Contains(output, marker) {
+			return marker
+		}
+	}
+	return ""
+}
+
+// runProbe runs a short-lived command in its own process group and returns
+// its bounded output.
+func runProbe(ctx context.Context, path string, args []string, timeout time.Duration) (stdout, stderr string, timedOut bool, err error) {
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	prog, cmdArgs := resolvePlatformCommand(path, args)
+	cmd := exec.CommandContext(pCtx, prog, cmdArgs...)
+	configureProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	var stdoutBuf, stderrBuf boundedBuffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	err = cmd.Run()
+	return stdoutBuf.String(), stderrBuf.String(), pCtx.Err() != nil, err
 }
 
 func (a *CLIAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (*acp.Session, error) {
@@ -399,6 +459,9 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 		if waitErr != nil {
 			stderrStr := strings.TrimSpace(stderrBuf.String())
 			acpErr := classifyProcessError(waitErr, stderrStr)
+			if a.notReadyMarker(stderrStr) != "" {
+				acpErr = acp.NewError(acp.CodeAdapterUnavailable, stderrStr, acp.ErrAdapterUnavailable)
+			}
 			sendTerminalEvent(runCtx, ch, acp.Event{
 				Type:      acp.EventError,
 				SessionID: session.ID,

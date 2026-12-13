@@ -10,6 +10,11 @@ func NewOmpAdapter(opts ...Option) *CLIAdapter {
 		Name:        "omp",
 		Binary:      "omp",
 		VersionArgs: []string{"--version"},
+		ReadyProbe: &ReadyProbe{
+			Args:     []string{"models"},
+			NotReady: []string{"No models available", "No default model selected"},
+			Hint:     "run `omp login` or set a provider API key",
+		},
 		Capabilities: acp.Capabilities{
 			SupportsStreaming:        true,
 			SupportsSessionResume:    true,
