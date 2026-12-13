@@ -10,6 +10,11 @@ func NewPiAdapter(opts ...Option) *CLIAdapter {
 		Name:        "pi",
 		Binary:      "pi",
 		VersionArgs: []string{"--version"},
+		ReadyProbe: &ReadyProbe{
+			Args:     []string{"--list-models"},
+			NotReady: []string{"No models available"},
+			Hint:     "run `pi auth login <provider>` or set a provider API key",
+		},
 		Capabilities: acp.Capabilities{
 			SupportsStreaming:        true,
 			SupportsSessionResume:    true,
