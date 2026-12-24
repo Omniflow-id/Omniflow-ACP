@@ -28,6 +28,7 @@ func WithBinary(binary string) Option {
 
 // CommandSpec describes how to invoke a CLI binary for a single ACP request.
 type CommandSpec struct {
+	Binary   string // Overrides the adapter's binary for this request.
 	Args     []string
 	Stdin    string
 	ExtraEnv []string
@@ -233,6 +234,10 @@ func (a *CLIAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (
 		Model:     opts.Model,
 		CreatedAt: time.Now().UTC(),
 		Metadata:  cloneMap(opts.Metadata),
+
+		Profile:      opts.Profile,
+		SettingsFile: opts.SettingsFile,
+		AddDirs:      append([]string(nil), opts.AddDirs...),
 	}
 
 	a.mu.Lock()
@@ -274,20 +279,27 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 		a.mu.Unlock()
 	}
 
-	binPath, err := exec.LookPath(a.cfg.Binary)
-	if err != nil {
-		releaseTurn()
-		return nil, acp.NewError(
-			acp.CodeAdapterUnavailable,
-			fmt.Sprintf("binary %q not found in PATH", a.cfg.Binary),
-			acp.ErrAdapterUnavailable,
-		)
-	}
-
 	spec, err := a.cfg.BuildCommand(session, req)
 	if err != nil {
 		releaseTurn()
 		return nil, err
+	}
+
+	binary := a.cfg.Binary
+	if spec.Binary != "" {
+		binary = spec.Binary
+	}
+	binPath, err := exec.LookPath(binary)
+	if err != nil {
+		releaseTurn()
+		if spec.Cleanup != nil {
+			spec.Cleanup()
+		}
+		return nil, acp.NewError(
+			acp.CodeAdapterUnavailable,
+			fmt.Sprintf("binary %q not found in PATH", binary),
+			acp.ErrAdapterUnavailable,
+		)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -348,7 +360,7 @@ func (a *CLIAdapter) SendPrompt(ctx context.Context, session *acp.Session, req a
 		if spec.Cleanup != nil {
 			spec.Cleanup()
 		}
-		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("failed to start %s: %v", a.cfg.Binary, err), acp.ErrAdapterUnavailable)
+		return nil, acp.NewError(acp.CodeAdapterUnavailable, fmt.Sprintf("failed to start %s: %v", binary, err), acp.ErrAdapterUnavailable)
 	}
 
 	ch := make(chan acp.Event, 32)

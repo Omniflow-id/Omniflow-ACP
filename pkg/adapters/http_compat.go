@@ -203,6 +203,9 @@ func (a *HTTPCompatAdapter) Doctor(ctx context.Context) acp.HealthStatus {
 }
 
 func (a *HTTPCompatAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (*acp.Session, error) {
+	if err := acp.ValidateSessionOptions(a.Capabilities(), opts); err != nil {
+		return nil, err
+	}
 	id := strings.TrimSpace(opts.SessionID)
 	resumed := id != ""
 	if id == "" {

@@ -19,22 +19,30 @@ func NewCodexAdapter(opts ...Option) *CLIAdapter {
 			SupportsToolApproval:     false,
 			SupportsStructuredOutput: true,
 			SupportsAutoApprove:      true,
+			SupportsGuarded:          true,
+			SupportsAddDirs:          true,
 		},
 		BuildCommand: func(session *acp.Session, req acp.Request) (CommandSpec, error) {
-			var args []string
-			if session.Resumed {
-				args = append(args, "exec", "resume", session.ID, "--json")
-			} else {
-				args = append(args, "exec", "--json")
+			// `exec resume` rejects the flags set here, so they go before the subcommand.
+			args := []string{"exec"}
+			for _, dir := range session.AddDirs {
+				args = append(args, "--add-dir", dir)
 			}
+			switch req.PermissionMode {
+			case acp.PermissionModePlan:
+				args = append(args, "--sandbox", "read-only")
+			case acp.PermissionModeGuarded:
+				args = append(args, "--approve-for-me")
+			}
+			if session.Resumed {
+				args = append(args, "resume", session.ID)
+			}
+			args = append(args, "--json")
 			if model := resolveModel(session, req); model != "" {
 				args = append(args, "--model", model)
 			}
-			switch req.PermissionMode {
-			case acp.PermissionModeAuto:
+			if req.PermissionMode == acp.PermissionModeAuto {
 				args = append(args, "--dangerously-bypass-approvals-and-sandbox")
-			case acp.PermissionModePlan:
-				args = append(args, "--sandbox", "read-only")
 			}
 
 			var cleanup func()

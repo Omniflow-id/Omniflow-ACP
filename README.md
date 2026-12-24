@@ -50,6 +50,9 @@ acp-cli run --adapter claude --timeout 60s "explain go.mod in 1 sentence"
 acp-cli run --adapter agy-acp --yolo --timeout 60s "list files in pkg/"
 acp-cli run --adapter commandcode-acp --timeout 60s "summarize README.md"
 
+# Run Claude Code under a named account, unattended, with its own permission rules
+acp-cli run --adapter claude --profile work --guarded --settings rules.json - < brief.md
+
 # Compare multiple agents side-by-side on the same prompt
 acp-cli compare --adapters claude,codex,opencode-acp "explain go.mod in 1 line"
 
@@ -85,6 +88,20 @@ acp-cli run --acp-cmd "codex-acp" "summarize git status"
 | `opencode-acp` | `acp-stdio` | `opencode acp` | Yes | Yes | No | Yes |
 | `pi` | `cli` | `pi -p --mode json` | Yes | No | No | No |
 | `qwen` | `acp-stdio` | `qwen --acp` | Yes | Yes | No | Yes |
+
+### Accounts and unattended runs
+
+| Flag | Works with | What it does |
+|---|---|---|
+| `--profile <name>` | `claude` | Calls `claude-profile <name> <claude args>` from your `PATH`: a script of yours that sets `CLAUDE_CONFIG_DIR` for that account and starts `claude` |
+| `--guarded` | `claude`, `codex`, `agy` | Runs without prompts but keeps the agent's own permission checks |
+| `--settings <path>` | `claude`, `agy` | Applies a settings file, such as allow and deny rules, to this run only |
+| `--add-dir <dir>` | `claude`, `codex`, `agy` | Lets the agent use one more directory. Repeatable |
+
+Codex has no per-run rules file, so `--settings` is rejected there; `--guarded` relies on its sandbox and automatic review.
+
+`--yolo` turns the permission checks off, so `--settings` rules may not apply to it. An adapter
+that does not support one of these options returns an error instead of ignoring it.
 
 ## Local HTTP + SSE Sidecar (`acp-cli serve`)
 

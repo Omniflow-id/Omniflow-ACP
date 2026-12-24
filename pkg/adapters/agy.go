@@ -20,10 +20,19 @@ func NewAgyAdapter(opts ...Option) *CLIAdapter {
 			SupportsToolApproval:     false,
 			SupportsStructuredOutput: true,
 			SupportsAutoApprove:      true,
+			SupportsGuarded:          true,
+			SupportsSettingsFile:     true,
+			SupportsAddDirs:          true,
 		},
 		ParseLine: parseAgyStreamLine,
 		BuildCommand: func(session *acp.Session, req acp.Request) (CommandSpec, error) {
 			args := []string{"--output-format", "stream-json"}
+			if session.SettingsFile != "" {
+				args = append(args, "--settings", session.SettingsFile)
+			}
+			for _, dir := range session.AddDirs {
+				args = append(args, "--add-dir", dir)
+			}
 			if session.Resumed {
 				args = append(args, "--resume", session.ID)
 			}
@@ -35,6 +44,8 @@ func NewAgyAdapter(opts ...Option) *CLIAdapter {
 				args = append(args, "--dangerously-skip-permissions")
 			case acp.PermissionModePlan:
 				args = append(args, "--mode", "plan")
+			case acp.PermissionModeGuarded:
+				args = append(args, "--mode", "accept-edits")
 			}
 			if req.JSONSchema != "" {
 				args = append(args, "--json-schema", req.JSONSchema)
