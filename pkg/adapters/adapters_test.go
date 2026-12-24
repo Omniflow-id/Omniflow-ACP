@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -630,5 +631,103 @@ func TestPromptWithoutModelsIsUnavailable(t *testing.T) {
 	}
 	if code != acp.CodeAdapterUnavailable {
 		t.Fatalf("error code = %q, want %s", code, acp.CodeAdapterUnavailable)
+	}
+}
+
+func promptArgs(t *testing.T, ad acp.Adapter, opts acp.SessionOptions, mode acp.PermissionMode) string {
+	t.Helper()
+	sess, err := ad.InitSession(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := ad.SendPrompt(context.Background(), sess, acp.Request{Prompt: "hello", PermissionMode: mode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for ev := range ch {
+		if ev.Type == acp.EventMessageDelta {
+			output.WriteString(ev.Text)
+		}
+	}
+	return strings.TrimSpace(output.String())
+}
+
+func TestGuardedRunArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub launcher is a shell script")
+	}
+	stub := writeStubBinary(t, `printf '%s:' "$(basename "$0")"; for a in "$@"; do printf '[%s]' "$a"; done; echo`)
+	dir := filepath.Dir(stub)
+	if err := os.Symlink(stub, filepath.Join(dir, "claude-profile")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	name := filepath.Base(stub) + ":"
+
+	cases := []struct {
+		name string
+		ad   acp.Adapter
+		opts acp.SessionOptions
+		want string
+	}{
+		{"claude with a profile", adapters.NewClaudeAdapter(adapters.WithBinary(stub)),
+			acp.SessionOptions{Profile: "work", Model: "opus", SettingsFile: "s.json", AddDirs: []string{"a", "b"}},
+			"claude-profile:[work][-p][--add-dir][a][--add-dir][b][--verbose][--output-format][stream-json][--settings][s.json][--model][opus][--permission-mode][auto][hello]"},
+		{"codex", adapters.NewCodexAdapter(adapters.WithBinary(stub)),
+			acp.SessionOptions{AddDirs: []string{"a"}},
+			name + "[exec][--add-dir][a][--approve-for-me][--json][hello]"},
+		{"codex resume keeps the sandbox flags on exec", adapters.NewCodexAdapter(adapters.WithBinary(stub)),
+			acp.SessionOptions{SessionID: "id1", AddDirs: []string{"a"}},
+			name + "[exec][--add-dir][a][--approve-for-me][resume][id1][--json][hello]"},
+		{"agy", adapters.NewAgyAdapter(adapters.WithBinary(stub)),
+			acp.SessionOptions{SettingsFile: "s.json", AddDirs: []string{"a"}},
+			name + "[--output-format][stream-json][--settings][s.json][--add-dir][a][--mode][accept-edits][--print=hello]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := promptArgs(t, tc.ad, tc.opts, acp.PermissionModeGuarded); got != tc.want {
+				t.Errorf("args\n got %s\nwant %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// Dropping one of these options silently would run an agent on the wrong
+// account or without its permission rules.
+func TestUnsupportedRunOptionsAreRejected(t *testing.T) {
+	reg := adapters.DefaultRegistry()
+	for _, info := range reg.List() {
+		ad, err := reg.Get(info.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caps := info.Capabilities
+		for name, tc := range map[string]struct {
+			supported bool
+			opts      acp.SessionOptions
+		}{
+			"profile":  {caps.SupportsProfiles, acp.SessionOptions{Profile: "work"}},
+			"settings": {caps.SupportsSettingsFile, acp.SessionOptions{SettingsFile: "s.json"}},
+			"add dirs": {caps.SupportsAddDirs, acp.SessionOptions{AddDirs: []string{"a"}}},
+		} {
+			if tc.supported {
+				continue
+			}
+			if _, err := ad.InitSession(context.Background(), tc.opts); !errors.Is(err, acp.ErrUnsupportedCapability) {
+				t.Errorf("%s with %s: err = %v, want ErrUnsupportedCapability", info.Name, name, err)
+			}
+		}
+		if !caps.SupportsGuarded {
+			err := acp.ValidateRequest(caps, &acp.Session{ID: "x"}, acp.Request{Prompt: "hi", PermissionMode: acp.PermissionModeGuarded})
+			if !errors.Is(err, acp.ErrUnsupportedCapability) {
+				t.Errorf("%s guarded: err = %v, want ErrUnsupportedCapability", info.Name, err)
+			}
+		}
+	}
+	for _, bad := range []string{"--model", "a b", "../x"} {
+		if _, err := adapters.NewClaudeAdapter().InitSession(context.Background(), acp.SessionOptions{Profile: bad}); !errors.Is(err, acp.ErrInvalidRequest) {
+			t.Errorf("profile %q: err = %v, want ErrInvalidRequest", bad, err)
+		}
 	}
 }

@@ -70,6 +70,9 @@ func (m *MockAdapter) ListModels(ctx context.Context) ([]acp.ModelInfo, error) {
 }
 
 func (m *MockAdapter) InitSession(ctx context.Context, opts acp.SessionOptions) (*acp.Session, error) {
+	if err := acp.ValidateSessionOptions(m.Capabilities(), opts); err != nil {
+		return nil, err
+	}
 	id := strings.TrimSpace(opts.SessionID)
 	resumed := id != ""
 	if id == "" {

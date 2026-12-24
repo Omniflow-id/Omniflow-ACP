@@ -106,6 +106,8 @@ Usage:
   acp-cli run --adapter <name> [flags] "<prompt>"
   acp-cli inspect --adapter <name> [flags] "<prompt>"
 
+Use - as the prompt to read it from stdin.
+
 Flags for run / inspect:
   --adapter <name>      Target adapter (mock, agy, agy-acp, claude, codex, dsh, omp, opencode, opencode-acp, pi)
   --acp-cmd <command>   Run any Open-Standard ACP stdio server directly (e.g. "codex-acp" or "agy acp --stdio")
@@ -116,6 +118,10 @@ Flags for run / inspect:
   --timeout <duration>  Request timeout (e.g. 30s, 2m)
   --yolo                Enable non-interactive auto-approve (PermissionModeAuto)
   --plan                Enable read-only/plan permission mode (PermissionModePlan)
+  --guarded             Run unattended with the agent's own permission checks on (claude, codex, agy)
+  --profile <name>      Account to use (claude, through claude-profile)
+  --settings <path>     Agent settings for this run only, such as permission rules (claude, agy)
+  --add-dir <dir>       Extra directory the agent may use, repeatable (claude, codex, agy)
   --json                Emit NDJSON events on stdout (always enabled for inspect)
 
 Flags for serve:
@@ -410,6 +416,14 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 	timeout := fs.Duration("timeout", 0, "request timeout")
 	yolo := fs.Bool("yolo", false, "auto-approve tool calls without prompting")
 	plan := fs.Bool("plan", false, "run in read-only/plan mode")
+	guarded := fs.Bool("guarded", false, "run unattended with the agent's own permission checks on")
+	profile := fs.String("profile", "", "account to use")
+	settings := fs.String("settings", "", "agent settings file for this run only")
+	var addDirs []string
+	fs.Func("add-dir", "extra directory the agent may use (repeatable)", func(dir string) error {
+		addDirs = append(addDirs, dir)
+		return nil
+	})
 	asJSON := fs.Bool("json", false, "output NDJSON stream")
 
 	if err := fs.Parse(args); err != nil {
@@ -424,12 +438,32 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 		return 2
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if prompt == "-" {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: read prompt from stdin: %v\n", err)
+			return 1
+		}
+		prompt = strings.TrimSpace(string(b))
+	}
 	if prompt == "" {
 		fmt.Fprintln(stderr, "error: prompt argument is required")
 		return 2
 	}
-	if *yolo && *plan {
-		fmt.Fprintln(stderr, "error: --yolo and --plan are mutually exclusive")
+	permMode := acp.PermissionModeDefault
+	modes := 0
+	for mode, on := range map[acp.PermissionMode]bool{
+		acp.PermissionModeAuto:    *yolo,
+		acp.PermissionModePlan:    *plan,
+		acp.PermissionModeGuarded: *guarded,
+	} {
+		if on {
+			permMode = mode
+			modes++
+		}
+	}
+	if modes > 1 {
+		fmt.Fprintln(stderr, "error: --yolo, --plan and --guarded are mutually exclusive")
 		return 2
 	}
 
@@ -456,9 +490,12 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 	}
 
 	sess, err := ad.InitSession(runCtx, acp.SessionOptions{
-		SessionID: *sessionID,
-		WorkDir:   *workDir,
-		Model:     *model,
+		SessionID:    *sessionID,
+		WorkDir:      *workDir,
+		Model:        *model,
+		Profile:      *profile,
+		SettingsFile: *settings,
+		AddDirs:      addDirs,
 	})
 	if err != nil {
 		writeCLIError(err, *asJSON || inspect, stdout, stderr)
@@ -467,13 +504,6 @@ func cmdRun(ctx context.Context, args []string, reg *acp.Registry, stdout, stder
 	defer func() {
 		_ = ad.CloseSession(context.Background(), sess.ID)
 	}()
-
-	permMode := acp.PermissionModeDefault
-	if *yolo {
-		permMode = acp.PermissionModeAuto
-	} else if *plan {
-		permMode = acp.PermissionModePlan
-	}
 
 	req := acp.Request{
 		Prompt:         prompt,

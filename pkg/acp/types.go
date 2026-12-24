@@ -40,6 +40,9 @@ const (
 	PermissionModeDefault PermissionMode = ""
 	PermissionModePlan    PermissionMode = "plan"
 	PermissionModeAuto    PermissionMode = "auto"
+	// PermissionModeGuarded runs unattended with the agent's own permission
+	// checks still active, unlike PermissionModeAuto, which bypasses them.
+	PermissionModeGuarded PermissionMode = "guarded"
 )
 
 // Transport identifies how an adapter communicates with its backend agent.
@@ -74,6 +77,10 @@ type Capabilities struct {
 	SupportsStructuredOutput bool      `json:"supports_structured_output"`
 	SupportsAutoApprove      bool      `json:"supports_auto_approve"`
 	SupportsChatOnly         bool      `json:"supports_chat_only,omitempty"`
+	SupportsGuarded          bool      `json:"supports_guarded,omitempty"`
+	SupportsProfiles         bool      `json:"supports_profiles,omitempty"`
+	SupportsSettingsFile     bool      `json:"supports_settings_file,omitempty"`
+	SupportsAddDirs          bool      `json:"supports_add_dirs,omitempty"`
 }
 
 // MCPServer describes an MCP server attached to an ACP session (passed in
@@ -109,7 +116,10 @@ type SessionOptions struct {
 	Env          map[string]string `json:"env,omitempty"`
 	Metadata     map[string]string `json:"metadata,omitempty"`
 	MCPServers   []MCPServer       `json:"mcp_servers,omitempty"`
-	Ephemeral    bool              `json:"-"` // Discard adapter state on close.
+	Profile      string            `json:"profile,omitempty"`       // Named account of the agent.
+	SettingsFile string            `json:"settings_file,omitempty"` // Agent settings for this session only.
+	AddDirs      []string          `json:"add_dirs,omitempty"`      // Extra directories the agent may use.
+	Ephemeral    bool              `json:"-"`                       // Discard adapter state on close.
 	ChatMessages []ChatMessage     `json:"-"`
 }
 
@@ -146,6 +156,10 @@ type Session struct {
 	Model     string            `json:"model,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+
+	Profile      string   `json:"profile,omitempty"`
+	SettingsFile string   `json:"settings_file,omitempty"`
+	AddDirs      []string `json:"add_dirs,omitempty"`
 }
 
 // Request represents a single prompt turn sent to an adapter session.
